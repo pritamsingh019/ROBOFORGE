@@ -1580,13 +1580,15 @@ dialog section > p {
 }
 
 /* Laptops with less width */
+@media (width <= 1340px) and (width > 860px) {
+  .view-title span {
+    display: none;
+  }
+}
 @media (width <= 1180px) and (width > 860px) {
   .brand {
     font-size: 0;
     gap: 0;
-  }
-  .view-title span {
-    display: none;
   }
 }
 

@@ -1,0 +1,47 @@
+name: Windows
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm test
+      - run: npm run build
+      # Hosted machines have no graphics card, so this proves function, not frame rate.
+      - name: Browser tests in Edge
+        run: |
+          node --test --test-concurrency=2 --test-reporter=spec "e2e/*.test.mjs" | Tee-Object log.txt
+          $code = $LASTEXITCODE
+          $lines = (Get-Content log.txt | Select-String '✔|✖|ℹ|Error|against') -join '%0A'
+          Write-Output "::notice title=Browser tests::$lines"
+          exit $code
+      - name: Qualification in Edge
+        run: |
+          node e2e/qualify.mjs 1366x768 | Tee-Object log.txt
+          $code = $LASTEXITCODE
+          $lines = (Get-Content log.txt) -join '%0A'
+          Write-Output "::notice title=Qualification::$lines"
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-qualification
+          path: qualification

@@ -49,3 +49,27 @@ for (const [width, height] of [
     await app.close();
   });
 }
+
+test('the 3D view comes back after the graphics driver resets', async () => {
+  const app = await openApp();
+  const canvas = app.page.locator('.viewport canvas');
+  await app.page.waitForTimeout(2500);
+  const before = await canvas.screenshot();
+  // What sleep, a driver update or a switch between graphics cards does to the page.
+  await canvas.evaluate(async (c) => {
+    const reset = c.getContext('webgl2').getExtension('WEBGL_lose_context');
+    const event = (name) => new Promise((done) => c.addEventListener(name, done, { once: true }));
+    const lost = event('webglcontextlost');
+    reset.loseContext();
+    await lost;
+    await new Promise((done) => setTimeout(done, 100));
+    const restored = event('webglcontextrestored');
+    reset.restoreContext();
+    await restored;
+  });
+  await app.page.waitForTimeout(1000);
+  const after = await canvas.screenshot();
+  // A blank view compresses to a small fraction of the real one.
+  assert.ok(after.length > before.length * 0.8, `${after.length} against ${before.length} bytes`);
+  await app.close();
+});

@@ -11,7 +11,7 @@ rendering on Linux.
 | Lint              | Pass, no warnings                               |
 | Formatting        | Pass                                            |
 | Unit, integration | 96 of 96 pass                                   |
-| Browser           | 13 of 13 pass                                   |
+| Browser           | 14 of 14 pass                                   |
 | Production build  | Pass, 1.03 MB of JavaScript (287 kB compressed) |
 
 ## Qualification

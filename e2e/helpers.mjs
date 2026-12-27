@@ -13,16 +13,24 @@ let server, browser, origin;
 before(async () => {
   server = await preview({ preview: { port: 4300, host: '127.0.0.1' }, logLevel: 'error' });
   origin = `http://127.0.0.1:${server.httpServer.address().port}`;
-  browser = await chromium.launch();
+  browser = await chromium.launch({
+    // Windows always has Edge, so nothing needs to be downloaded there.
+    channel: process.platform === 'win32' ? 'msedge' : undefined,
+    headless: !process.env.HEADED,
+    args: ['--start-maximized'],
+  });
 });
 after(async () => {
   await browser?.close();
   await server?.close();
 });
 
-/** Opens the app in a fresh profile. Page errors and requests to other hosts fail the test. */
+/** Opens the app in a fresh profile, filling the real window if `width` is null. Page errors and requests to other hosts fail the test. */
 export async function openApp({ width = 1366, height = 768 } = {}) {
-  const context = await browser.newContext({ viewport: { width, height }, acceptDownloads: true });
+  const context = await browser.newContext({
+    viewport: width === null ? null : { width, height },
+    acceptDownloads: true,
+  });
   const page = await context.newPage();
   page.setDefaultTimeout(20_000);
   const problems = [];

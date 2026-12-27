@@ -18,7 +18,7 @@ What the previous version lacked, and the defects found while building and testi
 | Optimize      | Two-run comparison only                                                          | Sweeps, trade-offs, CSV export                       |
 | Workspace     | One unnamed workspace                                                            | Projects, libraries, validated import and export     |
 | Learning      | Hints and objectives only                                                        | Guided experiments, quiz, concepts, reflection       |
-| Browser tests | None in the repository                                                           | 13 against the production build                      |
+| Browser tests | None in the repository                                                           | 14 against the production build                      |
 
 ## Defects found by testing and fixed
 
@@ -26,6 +26,8 @@ What the previous version lacked, and the defects found while building and testi
 - One bundled font was fetched only when a run first needed it, so it was missing if the server had stopped by then.
 - A sweep described a trade-off when the difference was zero at the precision shown.
 - A failed sidestep into a second obstacle was explained as if the first had been hit.
+- The 3D view stayed blank after a graphics reset, for example after sleep. It now redraws.
+- At 1280 px the mission's subtitle ran into the camera buttons.
 - A quiz answer was checked against a constant, which proved nothing. It now uses the simulator's integrator.
 
 ## Changes to earlier tests

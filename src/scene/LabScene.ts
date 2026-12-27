@@ -81,10 +81,12 @@ export class LabScene {
 
     this.scene.background = new THREE.Color(0x12171f);
     this.scene.fog = new THREE.Fog(0x12171f, 14, 32);
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.5;
-    pmrem.dispose();
+    this.lightEnvironment();
+    // Sleep or a switch of graphics card empties the view, and only changes are drawn.
+    this.renderer.domElement.addEventListener('webglcontextrestored', () => {
+      this.lightEnvironment();
+      this.stale = true;
+    });
 
     this.key.castShadow = true;
     this.key.shadow.mapSize.set(2048, 2048);
@@ -493,6 +495,14 @@ export class LabScene {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.stale = true;
+  }
+
+  /** Renders the reflections into a texture, which is lost with the graphics context. */
+  private lightEnvironment(): void {
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.5;
+    pmrem.dispose();
   }
 
   dispose(): void {
