@@ -35,7 +35,9 @@ export async function openApp({ width = 1366, height = 768 } = {}) {
   page.setDefaultTimeout(20_000);
   const problems = [];
   page.on('pageerror', (e) => problems.push(String(e)));
-  page.on('console', (m) => m.type() === 'error' && problems.push(m.text()));
+  page.on('console', (m) => {
+    if (m.type() === 'error') problems.push(`${m.text()} ${m.location().url}`);
+  });
   await context.route(
     (url) => url.protocol.startsWith('http') && url.origin !== origin,
     (route) => {
@@ -45,9 +47,11 @@ export async function openApp({ width = 1366, height = 768 } = {}) {
   );
   // Names the graphics driver and every reset of it in the log, to explain slow or failed runs.
   const started = Date.now();
-  await page.exposeFunction('graphicsNote', (note) =>
-    console.log(`graphics: ${((Date.now() - started) / 1000).toFixed(1)} s ${note}`),
-  );
+  let resets = 0;
+  await page.exposeFunction('graphicsNote', (note) => {
+    if (note === 'webglcontextlost') resets++;
+    console.log(`graphics: ${((Date.now() - started) / 1000).toFixed(1)} s ${note}`);
+  });
   await page.addInitScript(() => {
     for (const name of ['webglcontextlost', 'webglcontextrestored'])
       document.addEventListener(name, () => window.graphicsNote(name), true);
@@ -85,7 +89,18 @@ export async function openApp({ width = 1366, height = 768 } = {}) {
       return verdict.innerText();
     },
     async close() {
-      assert.deepEqual(problems, []);
+      // The browser may reset the graphics driver itself. Three.js then reports every shader it was
+      // compiling with an empty log. A shader that is really broken has a log, and still fails.
+      const interrupted = (p) =>
+        resets > 0 && /VALIDATE_STATUS false[\s\S]*Info Log:\s+\S*$/.test(p);
+      assert.deepEqual(
+        problems.filter((p) => !interrupted(p)),
+        [],
+      );
+      const lost = await page.locator('.viewport canvas').evaluate((c) => {
+        return c.getContext('webgl2').isContextLost();
+      });
+      assert.equal(lost, false, 'The 3D view did not recover');
       await context.close();
     },
   };
