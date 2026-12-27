@@ -2,20 +2,42 @@ import { predictionMatches } from '../learning/progress';
 import type { Metrics } from '../sim/metrics';
 import { useLab, type Run } from '../state/store';
 import { OUTCOME, PREDICTION } from './labels';
-import { diffRobots } from './params';
+import { diffRobots } from '../sim/params';
+import { useState } from 'react';
+import { Segmented } from './common';
+import { SweepForm, useSweep } from './Sweep';
 
-export function RunsPanel() {
+export function OptimizePanel() {
+  const tab = useSweep((s) => s.tab);
+  return (
+    <>
+      <Segmented
+        wide
+        label="Optimize view"
+        value={tab}
+        options={[
+          { value: 'runs', label: 'Experiments' },
+          { value: 'sweep', label: 'Parameter sweep' },
+        ]}
+        onChange={(t) => useSweep.setState({ tab: t })}
+      />
+      {tab === 'runs' ? <RunsPanel /> : <SweepForm />}
+    </>
+  );
+}
+
+function RunsPanel() {
+  const [clearing, setClearing] = useState(false);
   const all = useLab((s) => s.runs);
-  const missionId = useLab((s) => s.missionId);
   const activeId = useLab((s) => s.activeRunId);
   const baselineId = useLab((s) => s.baselineId);
   const { openRun, setBaseline, adoptRun, clearRuns, setStage } = useLab.getState();
-  const runs = all.filter((r) => r.missionId === missionId).toReversed();
+  const runs = all.toReversed();
   if (runs.length === 0) {
     return (
       <section>
         <h2>Experiments</h2>
-        <p className="muted">No finished runs for this mission yet.</p>
+        <p className="muted">No finished runs in this project yet.</p>
         <div className="actions inline">
           <button className="primary" onClick={() => setStage('predict')}>
             Make a prediction
@@ -27,7 +49,7 @@ export function RunsPanel() {
   return (
     <>
       <section>
-        <h2>Experiments</h2>
+        <h2>Experiment history</h2>
         <ul className="runs">
           {runs.map((r) => {
             const o = OUTCOME[r.metrics.outcome];
@@ -38,6 +60,9 @@ export function RunsPanel() {
                     Run {r.n} <em className={o.tone}>{o.label}</em>
                   </strong>
                   <span>{r.finding}</span>
+                  <span className="muted">
+                    {r.mission.name}, {r.metrics.time.toFixed(1)} s, {r.metrics.energy.toFixed(0)} J
+                  </span>
                   <span className="muted">
                     {r.prediction
                       ? `Predicted “${PREDICTION[r.prediction.outcome].short}”: ${predictionMatches(r.prediction, r.metrics) ? 'correct' : 'incorrect'}`
@@ -63,9 +88,13 @@ export function RunsPanel() {
         <button className="primary" onClick={() => setStage('design')}>
           Refine design
         </button>
-        <button onClick={() => confirm('Delete every saved run, for all missions?') && clearRuns()}>
-          Delete all runs
-        </button>
+        {clearing ? (
+          <button className="danger" onClick={clearRuns}>
+            Delete all {runs.length} runs for good
+          </button>
+        ) : (
+          <button onClick={() => setClearing(true)}>Delete all runs</button>
+        )}
       </section>
     </>
   );
@@ -80,6 +109,8 @@ const METRICS: {
   { label: 'Collisions', value: (m) => m.collisions, digits: 0, unit: '' },
   { label: 'Travel time', value: (m) => m.time, digits: 2, unit: 's' },
   { label: 'Path length', value: (m) => m.distance, digits: 2, unit: 'm' },
+  { label: 'Energy (model)', value: (m) => m.energy, digits: 0, unit: 'J' },
+  { label: 'Smallest clearance', value: (m) => m.clearance, digits: 2, unit: 'm' },
   { label: 'Final distance to beacon', value: (m) => m.targetError, digits: 2, unit: 'm' },
   { label: 'Mean route deviation', value: (m) => m.meanDeviation, digits: 3, unit: 'm' },
   { label: 'Max route deviation', value: (m) => m.maxDeviation, digits: 3, unit: 'm' },
@@ -151,7 +182,14 @@ export function ComparePanel() {
           </p>
         </section>
       )}
+      {other && <TradeOff from={other} to={active} />}
       <Repeatability run={active} />
+      {active.reflection && (
+        <section>
+          <h2>Your conclusion, run {active.n}</h2>
+          <p>{active.reflection}</p>
+        </section>
+      )}
       {active.prediction?.reason && (
         <section>
           <h2>Your reasoning, run {active.n}</h2>
@@ -159,6 +197,40 @@ export function ComparePanel() {
         </section>
       )}
     </>
+  );
+}
+
+/** States what one passing run gained and gave up against another. */
+function TradeOff({ from, to }: { from: Run; to: Run }) {
+  const [a, b] = [from.metrics, to.metrics];
+  if (from.mission.id !== to.mission.id) {
+    return (
+      <section>
+        <p className="muted">
+          These runs are from different missions, so their times and paths are not comparable.
+        </p>
+      </section>
+    );
+  }
+  if (a.outcome !== 'success' || b.outcome !== 'success') return null;
+  const items = [
+    { name: 'time', d: b.time - a.time, unit: 's', digits: 1, lessIsBetter: true },
+    { name: 'model energy', d: b.energy - a.energy, unit: 'J', digits: 0, lessIsBetter: true },
+    { name: 'clearance', d: b.clearance - a.clearance, unit: 'm', digits: 2, lessIsBetter: false },
+  ].filter((i) => Number(i.d.toFixed(i.digits)) !== 0);
+  const say = (i: (typeof items)[number]) =>
+    `${Math.abs(i.d).toFixed(i.digits)} ${i.unit} ${i.d < 0 ? 'less' : 'more'} ${i.name}`;
+  const better = items.filter((i) => i.d < 0 === i.lessIsBetter);
+  const worse = items.filter((i) => i.d < 0 !== i.lessIsBetter);
+  return (
+    <section>
+      <h2>Trade-off</h2>
+      <p>
+        {items.length === 0
+          ? 'Both runs completed the mission with the same time, energy and clearance.'
+          : `Compared with run ${from.n}, run ${to.n} gained ${better.map(say).join(' and ') || 'nothing'} and gave up ${worse.map(say).join(' and ') || 'nothing'}.`}
+      </p>
+    </section>
   );
 }
 

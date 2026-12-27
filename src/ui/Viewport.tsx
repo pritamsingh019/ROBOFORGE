@@ -1,12 +1,14 @@
 import { predictionMatches } from '../learning/progress';
 import { useEffect, useRef, useState } from 'react';
 import { LabScene } from '../scene/LabScene';
-import { getMission } from '../sim/missions';
 import { advanceLab, isReviewStage, useLab, type CameraMode } from '../state/store';
+import { IconButton } from './common';
+import { Icon } from './icons';
 import { OUTCOME, PREDICTION } from './labels';
 
 const CAMERAS: { mode: CameraMode; label: string }[] = [
-  { mode: 'orbit', label: 'Overview' },
+  { mode: 'rover', label: 'Rover' },
+  { mode: 'orbit', label: 'Arena' },
   { mode: 'chase', label: 'Follow' },
   { mode: 'top', label: 'Plan' },
 ];
@@ -46,17 +48,18 @@ export function Viewport() {
       <div ref={host} className="viewport-canvas" />
       {error && <p className="viewport-error">{error}</p>}
       <Overlay />
+      <Toast />
     </main>
   );
 }
 
 function Overlay() {
   const stage = useLab((s) => s.stage);
-  const missionId = useLab((s) => s.missionId);
   const camera = useLab((s) => s.camera);
   const setCamera = useLab((s) => s.setCamera);
   const hasBaseline = useLab((s) => s.baseline !== null && s.status === 'finished');
-  const mission = getMission(missionId);
+  const mission = useLab((s) => (isReviewStage(s.stage) && s.recording?.mission) || s.mission);
+  const editing = useLab((s) => s.arenaEditing);
   const review = isReviewStage(stage);
   const exploded = useLab((s) => s.exploded);
   const setExploded = useLab((s) => s.setExploded);
@@ -98,13 +101,17 @@ function Overlay() {
               ? 'Click a component to inspect it'
               : 'Drag parts to fit, move or remove them'}
           </li>
+        ) : editing ? (
+          <li>Drag items to move them. They snap to 50 mm.</li>
+        ) : camera === 'rover' ? (
+          <li>Click a component to inspect it. Drag to orbit, scroll to zoom.</li>
         ) : (
           <>
             <Key color="var(--cyan)">Sensor coverage</Key>
             <Key color="var(--blue)">Stopping distance</Key>
           </>
         )}
-        {stage !== 'construct' && <Key dashed>Reference route</Key>}
+        {camera !== 'rover' && stage !== 'construct' && <Key dashed>Reference route</Key>}
       </ul>
       {review && <Verdict />}
     </>
@@ -137,14 +144,34 @@ function Verdict() {
             {predictionMatches(run.prediction, run.metrics)
               ? 'The run agreed.'
               : 'The run disagreed.'}
-            {run.prediction.time !== null &&
-              ` Time: ${run.prediction.time} s estimated, ${run.metrics.time.toFixed(2)} s measured.`}
           </p>
         )}
       </div>
       <button className="primary" onClick={() => setStage('investigate')}>
         Investigate
       </button>
+    </div>
+  );
+}
+
+function Toast() {
+  const notice = useLab((s) => s.notice);
+  const dismiss = useLab((s) => s.dismissNotice);
+  useEffect(() => {
+    // Problems stay until dismissed.
+    if (!notice || notice.tone === 'bad') return;
+    const timer = setTimeout(dismiss, 6000);
+    return () => clearTimeout(timer);
+  }, [notice, dismiss]);
+  return (
+    <div className="toast-area" role="status">
+      {notice && (
+        <div className={`toast ${notice.tone}`}>
+          <Icon name={notice.tone === 'bad' ? 'error' : 'check'} />
+          <span>{notice.text}</span>
+          <IconButton icon="close" label="Dismiss" onClick={dismiss} />
+        </div>
+      )}
     </div>
   );
 }

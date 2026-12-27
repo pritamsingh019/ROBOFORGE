@@ -1,4 +1,4 @@
-import type { Block, BlockKind, Program, RobotConfig } from './types';
+import type { Sector, Block, BlockKind, Program, RobotConfig } from './types';
 import { PLATFORM, wheelSpeed } from './kinematics';
 import { rad } from './geometry';
 
@@ -10,14 +10,24 @@ export interface ControllerInput {
   /** Accumulated wheel travel from the encoders, m. */
   encL: number;
   encR: number;
-  /** Closest sensor return, or null. */
-  obstacle: number | null;
+  /** Closest sensor return in a direction, or null. */
+  range(sector: Sector): number | null;
   accel: number;
 }
 
 export interface WheelCommand {
   l: number;
   r: number;
+}
+
+/**
+ * Anything that can drive the rover. The block interpreter is the only
+ * implementation today; a different language or remote controller plugs in here.
+ */
+export interface Controller {
+  readonly activeBlockId: string | null;
+  readonly finished: boolean;
+  tick(input: ControllerInput): WheelCommand;
 }
 
 export type ProgramEvent =
@@ -29,6 +39,8 @@ interface Scope {
   next: number;
   /** Further passes left after the current one; > 0 only for repeat bodies. */
   passes: number;
+  /** Tick on which the current pass began. */
+  since: number;
 }
 
 type Motion = Exclude<Block, { kind: 'ifObstacle' | 'repeat' }>;
@@ -49,8 +61,9 @@ const REST = 1e-6;
 const ARRIVED = 1e-4;
 
 /** Executes a block program one tick at a time and outputs wheel commands. */
-export class Interpreter {
+export class Interpreter implements Controller {
   private stack: Scope[];
+  private now = 0;
   private action: Action | null = null;
   private lastCommand: WheelCommand = HALT;
   /** Encoder position where a drive that just completed was meant to end. */
@@ -63,7 +76,7 @@ export class Interpreter {
     private readonly robot: RobotConfig,
     private readonly emit: (e: ProgramEvent) => void,
   ) {
-    this.stack = [{ blocks: program, next: 0, passes: 0 }];
+    this.stack = [{ blocks: program, next: 0, passes: 0, since: 0 }];
     this.driveL = wheelSpeed(robot.leftRpm, robot.wheelDiameter);
     this.driveR = wheelSpeed(robot.rightRpm, robot.wheelDiameter);
   }
@@ -77,6 +90,7 @@ export class Interpreter {
   }
 
   tick(input: ControllerInput): WheelCommand {
+    this.now++;
     for (let ops = 0; ops < MAX_CONTROL_OPS_PER_TICK; ops++) {
       if (this.action) {
         const { kind } = this.action.block;
@@ -86,13 +100,15 @@ export class Interpreter {
         this.action = null;
       }
       const block = this.fetch();
+      if (block === 'yield') return this.lastCommand;
       if (!block) return (this.lastCommand = HALT);
       this.begin(block, input);
     }
     return this.lastCommand;
   }
 
-  private fetch(): Block | null {
+  /** Next block; `yield` when a loop pass used no time and must wait a tick. */
+  private fetch(): Block | 'yield' | null {
     let scope: Scope | undefined;
     while ((scope = this.stack.at(-1))) {
       const block = scope.blocks[scope.next];
@@ -101,6 +117,8 @@ export class Interpreter {
         return block;
       }
       if (scope.passes > 0 && scope.blocks.length > 0) {
+        if (scope.since === this.now) return 'yield';
+        scope.since = this.now;
         scope.passes--;
         scope.next = 0;
       } else {
@@ -112,12 +130,19 @@ export class Interpreter {
 
   private begin(block: Block, input: ControllerInput): void {
     if (block.kind === 'ifObstacle') {
-      const result = input.obstacle !== null;
-      this.emit({ type: 'condition', blockId: block.id, result, distance: input.obstacle });
-      this.stack.push({ blocks: result ? block.then : block.else, next: 0, passes: 0 });
+      const distance = input.range(block.sector);
+      const result = distance !== null && (block.within === null || distance <= block.within);
+      this.emit({
+        type: 'condition',
+        blockId: block.id,
+        result,
+        distance: result ? distance : null,
+      });
+      const blocks = result ? block.then : block.else;
+      this.stack.push({ blocks, next: 0, passes: 0, since: this.now });
     } else if (block.kind === 'repeat') {
-      if (block.count > 0)
-        this.stack.push({ blocks: block.body, next: 0, passes: block.count - 1 });
+      const passes = (block.count ?? Infinity) - 1;
+      if (passes >= 0) this.stack.push({ blocks: block.body, next: 0, passes, since: this.now });
     } else {
       this.emit({ type: 'instruction', blockId: block.id, kind: block.kind });
       this.action = { block, origin: null, elapsed: 0 };

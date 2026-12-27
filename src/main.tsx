@@ -8,6 +8,9 @@ import '@fontsource/ibm-plex-mono/latin-500.css';
 import './styles.css';
 import { App } from './ui/App';
 
+// Fetch every bundled font now, not on first use, so the open page needs no server again.
+void Promise.allSettled([...document.fonts].map((font) => font.load()));
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

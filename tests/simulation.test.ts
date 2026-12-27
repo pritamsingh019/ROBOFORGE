@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { raycast, boxPoly, polysOverlap, deg } from '../src/sim/geometry';
 import { derive, integrate, wheelSpeed } from '../src/sim/kinematics';
-import { BASE_ROBOT, MISSIONS, getMission } from '../src/sim/missions';
+import { BASE_ROBOT, MISSIONS, box, getMission } from '../src/sim/missions';
 import { computeMetrics, traceHash } from '../src/sim/metrics';
 import { DT, Simulation, runMission } from '../src/sim/simulation';
 import { diagnose } from '../src/sim/diagnostics';
@@ -57,12 +57,18 @@ describe('geometry', () => {
 
 describe('acceptance A–D: configuration and program drive motion', () => {
   it('A: wheel size changes calculated movement', () => {
-    const travelAfter2s = (wheelDiameter: number) => {
+    // A larger wheel is faster once settled, but the same motor accelerates it more slowly.
+    const settled = (wheelDiameter: number) => {
       const s = new Simulation(open, { ...robot, wheelDiameter }, forward(20));
-      while (s.time < 2) s.step();
-      return s.recording.frames.at(-1)!.x;
+      while (s.time < 8) s.step();
+      return s.recording.frames.at(-1)!;
     };
-    expect(travelAfter2s(0.18)).toBeGreaterThan(travelAfter2s(0.1) * 1.4);
+    const [large, small] = [settled(0.18), settled(0.1)];
+    expect(large.vl / small.vl).toBeCloseTo(1.8, 6);
+    expect(large.x).toBeGreaterThan(small.x * 1.4);
+    expect(derive({ ...robot, wheelDiameter: 0.18 }).accel).toBeLessThan(
+      derive({ ...robot, wheelDiameter: 0.1 }).accel,
+    );
   });
 
   it('B: a left/right speed difference bends the trajectory the right way', () => {
@@ -104,15 +110,21 @@ describe('acceptance A–D: configuration and program drive motion', () => {
     expect(end(robot, [{ id: 'w', kind: 'wait', seconds: 1.5 }]).t).toBeCloseTo(1.5 + DT, 5);
 
     const branch: Program = [
-      { id: 'i', kind: 'ifObstacle', then: [{ id: 's', kind: 'stop' }], else: forward(0.5) },
+      {
+        id: 'i',
+        kind: 'ifObstacle',
+        sector: 'any',
+        within: null,
+        then: [{ id: 's', kind: 'stop' }],
+        else: forward(0.5),
+      },
     ];
     expect(end(robot, branch).x).toBeCloseTo(0.5, 2);
     const blocked: Mission = {
       ...open,
       obstacles: [
         {
-          ...getMission('corridor').obstacles[4]!,
-          poly: boxPoly({ x: 1, y: 0 }, { x: 0.4, y: 1 }),
+          ...box('b', 'Block', 'slab', [1, 0], [0.4, 1], 0.5),
         },
       ],
     };
@@ -164,7 +176,7 @@ describe('acceptance E–I: failure, forensics, correction, reproducibility', ()
     ).toBe(true);
   });
 
-  it.each(MISSIONS.map((x) => [x.id, x] as const))(
+  it.each(MISSIONS.filter((x) => x.id !== 'blocked').map((x) => [x.id, x] as const))(
     'G/H: %s fails by design and its recommended correction succeeds',
     (id, mission) => {
       const before = runMission(mission, mission.defaultRobot, mission.defaultProgram);
@@ -191,7 +203,7 @@ describe('acceptance E–I: failure, forensics, correction, reproducibility', ()
 
   it('I: identical inputs give an identical trace; different inputs do not', () => {
     expect(traceHash(runMission(m, m.defaultRobot, m.defaultProgram))).toBe(traceHash(failing));
-    const other = runMission(m, { ...m.defaultRobot, sensorRange: 0.41 }, m.defaultProgram);
+    const other = runMission(m, { ...m.defaultRobot, sensorRange: 0.31 }, m.defaultProgram);
     expect(traceHash(other)).not.toBe(traceHash(failing));
   });
 });
@@ -242,14 +254,19 @@ describe('forensic claims against the simulated motion', () => {
     const rec = runMission(m, r, m.defaultProgram);
     const at = events(rec, 'condition').find((e) => e.type === 'condition' && e.result)!;
     const from = rec.frames[at.frame]!;
-    const rest = rec.frames.slice(at.frame).find((f) => f.vl === 0 && f.vr === 0)!;
-    const { braking, accel } = derive(r);
+    // The pivot can start between two recorded frames, so rest means no forward speed.
+    const rest = rec.frames.slice(at.frame).find((f) => Math.abs(f.vl + f.vr) < 1e-9)!;
+    const { braking, brake, accel } = derive(r);
     expect(rest.travelled - from.travelled).toBeGreaterThan(braking * 0.96);
     expect(rest.travelled - from.travelled).toBeLessThan(braking * 1.01);
-    expect((from.vl - rest.vl) / (rest.t - from.t)).toBeCloseTo(accel, 1);
+    expect((from.vl - rest.vl) / (rest.t - from.t)).toBeCloseTo(brake, 1);
     for (let i = 1; i < rec.frames.length; i++) {
       const [a, b] = [rec.frames[i - 1]!, rec.frames[i]!];
-      expect(Math.abs(b.vl - a.vl)).toBeLessThanOrEqual(accel * (b.t - a.t) + 1e-9);
+      // Speeding up is bounded by the motor, slowing down (in either direction) by the brake.
+      const change = (Math.abs(b.vl) - Math.abs(a.vl)) / (b.t - a.t);
+      if (a.contactId || b.contactId) continue;
+      expect(change).toBeLessThanOrEqual(accel + 1e-6);
+      expect(change).toBeGreaterThanOrEqual(-brake - 1e-6);
     }
   });
 

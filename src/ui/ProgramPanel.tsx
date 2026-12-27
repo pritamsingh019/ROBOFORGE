@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { Block, BlockKind, Program } from '../sim/types';
+import type { Block, BlockKind, Program, Sector } from '../sim/types';
 import {
   createBlock,
   insertBlock,
@@ -10,11 +10,16 @@ import {
 } from '../state/program';
 import type { Branch, Slot } from '../state/program';
 import { useLab } from '../state/store';
+import { EXAMPLES } from '../state/examples';
+import { validateProgram } from '../sim/validation';
+import { IconButton } from './common';
+import { Icon } from './icons';
+import { LibrarySection } from './Library';
 import { NumberInput } from './NumberInput';
 
 const BLOCKS: Record<BlockKind, { label: string; group: 'motion' | 'logic'; hint: string }> = {
   forward: {
-    label: 'Move forward',
+    label: 'Forward',
     group: 'motion',
     hint: 'Drive until the encoders reach the distance',
   },
@@ -27,7 +32,7 @@ const BLOCKS: Record<BlockKind, { label: string; group: 'motion' | 'logic'; hint
     group: 'logic',
     hint: 'Check the sensor once and choose a branch',
   },
-  repeat: { label: 'Repeat', group: 'logic', hint: 'Run the enclosed sequence several times' },
+  repeat: { label: 'Repeat', group: 'logic', hint: 'Run the enclosed blocks again and again' },
 };
 
 const ROOT_END = (p: Program): Slot => ({ parentId: null, branch: 'body', index: p.length });
@@ -38,6 +43,8 @@ interface Editing {
   target: Slot;
   setTarget(slot: Slot): void;
   drop(slot: Slot, data: DataTransfer): void;
+  /** Validation messages by block id. */
+  flagged: Map<string, string>;
 }
 
 export function ProgramEditor() {
@@ -45,6 +52,9 @@ export function ProgramEditor() {
   const setProgram = useLab((s) => s.setProgram);
   const setStage = useLab((s) => s.setStage);
   const [chosen, setTarget] = useState<Slot | null>(null);
+  const robot = useLab((s) => s.robot);
+  const issues = validateProgram(program, robot);
+  const flagged = new Map(issues.flatMap((i) => (i.blockId ? [[i.blockId, i.message]] : [])));
   const target = chosen && slotExists(program, chosen) ? chosen : ROOT_END(program);
 
   const insert = (kind: BlockKind, slot: Slot) => {
@@ -67,7 +77,7 @@ export function ProgramEditor() {
   return (
     <>
       <section className="palette">
-        <h2>Blocks</h2>
+        <h2>Add a block</h2>
         <div>
           {(Object.keys(BLOCKS) as BlockKind[]).map((kind) => (
             <button
@@ -82,17 +92,25 @@ export function ProgramEditor() {
             </button>
           ))}
         </div>
-        <p className="muted">Click to add at the marker, or drag into place.</p>
+        <p className="muted">Click to add at the highlighted line, or drag into place.</p>
       </section>
       <section>
         <h2>Program</h2>
+        {program.length === 0 && <p className="muted">Empty. Add a block or load an example.</p>}
         <Sequence
           blocks={program}
           parentId={null}
           branch="body"
           activeId={null}
-          editing={{ target, setTarget, drop }}
+          editing={{ target, setTarget, drop, flagged }}
         />
+        {issues
+          .filter((i) => !i.blockId)
+          .map((i) => (
+            <p key={i.message} className="issue warn">
+              <Icon name="warning" size={16} /> {i.message}
+            </p>
+          ))}
       </section>
       <section className="actions">
         <button className="primary" onClick={() => setStage('predict')}>
@@ -100,6 +118,21 @@ export function ProgramEditor() {
         </button>
         {program.length > 0 && <button onClick={() => setProgram([])}>Clear program</button>}
       </section>
+      <section>
+        <h2>Examples</h2>
+        <ul className="library">
+          {EXAMPLES.map((e) => (
+            <li key={e.name}>
+              <span>
+                {e.name}
+                <small>{e.about}</small>
+              </span>
+              <button onClick={() => setProgram(e.build())}>Load</button>
+            </li>
+          ))}
+        </ul>
+      </section>
+      <LibrarySection kind="programs" title="Saved programs" />
     </>
   );
 }
@@ -228,29 +261,31 @@ function BlockView({ block, slot, siblings, activeId, editing }: BlockProps) {
         <BlockParams block={block} disabled={!editing} change={change} />
         {editing && (
           <span className="block-tools">
-            <button
-              aria-label={`Move ${label} up`}
+            <IconButton
+              icon="up"
+              label={`Move ${label} up`}
               disabled={slot.index === 0}
               onClick={() => shift(slot.index - 1)}
-            >
-              ↑
-            </button>
-            <button
-              aria-label={`Move ${label} down`}
+            />
+            <IconButton
+              icon="down"
+              label={`Move ${label} down`}
               disabled={slot.index === siblings - 1}
               onClick={() => shift(slot.index + 2)}
-            >
-              ↓
-            </button>
-            <button
-              aria-label={`Delete ${label}`}
+            />
+            <IconButton
+              icon="close"
+              label={`Delete ${label}`}
               onClick={() => setProgram(removeBlock(program, block.id))}
-            >
-              ×
-            </button>
+            />
           </span>
         )}
       </div>
+      {editing?.flagged.has(block.id) && (
+        <p className="issue warn">
+          <Icon name="warning" size={16} /> {editing.flagged.get(block.id)}
+        </p>
+      )}
       {block.kind === 'repeat' && nested(block.body, 'body')}
       {block.kind === 'ifObstacle' && (
         <>
@@ -323,15 +358,63 @@ function BlockParams(p: { block: Block; disabled: boolean; change(c: Partial<Blo
     case 'repeat':
       return (
         <span className="param">
-          <NumberInput
-            label="Repetitions"
-            value={block.count}
-            min={1}
-            max={500}
+          <select
+            aria-label="How long to repeat"
             disabled={disabled}
-            onCommit={(n) => change({ count: Math.round(n) })}
-          />
-          times
+            value={block.count === null ? 'forever' : 'times'}
+            onChange={(e) => change({ count: e.target.value === 'forever' ? null : 5 })}
+          >
+            <option value="forever">until the mission ends</option>
+            <option value="times">a number of times</option>
+          </select>
+          {block.count !== null && (
+            <NumberInput
+              label="Repetitions"
+              value={block.count}
+              min={1}
+              max={500}
+              disabled={disabled}
+              onCommit={(n) => change({ count: Math.round(n) })}
+            />
+          )}
+        </span>
+      );
+    case 'ifObstacle':
+      return (
+        <span className="param">
+          <select
+            aria-label="Direction to check"
+            disabled={disabled}
+            value={block.sector}
+            onChange={(e) => change({ sector: e.target.value as Sector })}
+          >
+            <option value="any">in any direction</option>
+            <option value="ahead">ahead</option>
+            <option value="left">on the left</option>
+            <option value="right">on the right</option>
+          </select>
+          <select
+            aria-label="Distance limit"
+            disabled={disabled}
+            value={block.within === null ? 'range' : 'within'}
+            onChange={(e) => change({ within: e.target.value === 'range' ? null : 0.5 })}
+          >
+            <option value="range">within sensor range</option>
+            <option value="within">closer than</option>
+          </select>
+          {block.within !== null && (
+            <>
+              <NumberInput
+                label="Distance limit in metres"
+                value={block.within}
+                min={0.05}
+                max={4}
+                disabled={disabled}
+                onCommit={(within) => change({ within })}
+              />
+              m
+            </>
+          )}
         </span>
       );
     default:

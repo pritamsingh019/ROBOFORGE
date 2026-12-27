@@ -17,24 +17,23 @@ function floorTexture(width: number, depth: number): THREE.CanvasTexture {
   canvas.width = width * px;
   canvas.height = depth * px;
   const g = canvas.getContext('2d')!;
-  g.fillStyle = '#232c38';
+  g.fillStyle = '#2c333d';
   g.fillRect(0, 0, canvas.width, canvas.height);
   const rnd = seeded(7);
-  for (let i = 0; i < 5200; i++) {
+  for (let i = 0; i < 9000; i++) {
     const v = rnd();
-    g.fillStyle = v > 0.5 ? `rgba(150,170,195,${0.05 * rnd()})` : `rgba(0,0,0,${0.16 * rnd()})`;
-    const r = 1 + rnd() * 9;
+    g.fillStyle = v > 0.5 ? `rgba(190,205,222,${0.07 * rnd()})` : `rgba(0,0,0,${0.12 * rnd()})`;
+    const r = 0.6 + rnd() * 2.2;
     g.fillRect(rnd() * canvas.width, rnd() * canvas.height, r, r * (0.4 + rnd()));
   }
-  for (let i = 0; i < 26; i++) {
-    g.strokeStyle = `rgba(4,7,11,${0.2 + rnd() * 0.3})`;
-    g.lineWidth = 0.8 + rnd() * 1.4;
-    g.beginPath();
-    let x = rnd() * canvas.width;
-    let y = rnd() * canvas.height;
-    g.moveTo(x, y);
-    for (let k = 0; k < 7; k++) g.lineTo((x += (rnd() - 0.5) * 90), (y += (rnd() - 0.5) * 90));
-    g.stroke();
+  // Large soft stains break up the flat colour.
+  for (let i = 0; i < 40; i++) {
+    const [x, y, r] = [rnd() * canvas.width, rnd() * canvas.height, 80 + rnd() * 260];
+    const stain = g.createRadialGradient(x, y, 0, x, y, r);
+    stain.addColorStop(0, rnd() > 0.5 ? 'rgba(12,16,22,0.16)' : 'rgba(150,165,185,0.06)');
+    stain.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = stain;
+    g.fillRect(x - r, y - r, 2 * r, 2 * r);
   }
   // Half-metre and metre survey grid.
   for (let i = 0; i <= width * 2; i++) line(g, i * 100, 0, i * 100, canvas.height, i % 2 === 0);
@@ -42,7 +41,7 @@ function floorTexture(width: number, depth: number): THREE.CanvasTexture {
     const y = canvas.height - i * 100;
     line(g, 0, y, canvas.width, y, i % 2 === 0);
   }
-  g.fillStyle = 'rgba(160,190,220,0.5)';
+  g.fillStyle = 'rgba(200,215,232,0.6)';
   g.font = '500 20px "IBM Plex Mono", monospace';
   for (let i = 1; i < width; i++) g.fillText(`${i} m`, i * px + 7, canvas.height - 9);
   for (let i = 1; i < depth; i++) g.fillText(`${i} m`, 9, canvas.height - i * px - 7);
@@ -60,8 +59,8 @@ function line(
   y2: number,
   major: boolean,
 ) {
-  g.strokeStyle = major ? 'rgba(110,150,190,0.30)' : 'rgba(110,150,190,0.10)';
-  g.lineWidth = major ? 2 : 1;
+  g.strokeStyle = major ? 'rgba(16,21,28,0.75)' : 'rgba(150,175,200,0.07)';
+  g.lineWidth = major ? 3 : 1;
   g.beginPath();
   g.moveTo(x1, y1);
   g.lineTo(x2, y2);
@@ -92,33 +91,50 @@ function hazardTexture(): THREE.CanvasTexture {
 /** Everything static in the arena. Obstacle meshes match their colliders in plan. */
 export class Environment {
   readonly group = new THREE.Group();
+  private readonly items = new THREE.Group();
   private readonly obstacleMeshes = new Map<string, THREE.Mesh>();
-  private beacon = new THREE.Group();
   private ring: THREE.Mesh | null = null;
 
-  constructor(mission: Mission) {
-    const { width, depth } = mission.bounds;
+  constructor(bounds: Mission['bounds']) {
+    const { width, depth } = bounds;
     const floor = new THREE.Mesh(
       new THREE.PlaneGeometry(width, depth),
       new THREE.MeshStandardMaterial({
         map: floorTexture(width, depth),
-        roughness: 0.82,
-        metalness: 0.12,
+        roughness: 0.78,
+        metalness: 0.05,
       }),
     );
     floor.rotation.x = -Math.PI / 2;
     floor.position.set(width / 2, 0, -depth / 2);
     floor.receiveShadow = true;
     const plinth = new THREE.Mesh(
-      new THREE.BoxGeometry(width + 0.6, 0.16, depth + 0.6),
-      new THREE.MeshStandardMaterial({ color: 0x0f141b, roughness: 0.7, metalness: 0.4 }),
+      new RoundedBoxGeometry(width + 0.5, 0.16, depth + 0.5, 3, 0.03),
+      std(0x20262f, 0.6, 0.5),
     );
     plinth.position.set(width / 2, -0.085, -depth / 2);
     plinth.receiveShadow = true;
-    this.group.add(floor, plinth);
+    this.group.add(floor, plinth, this.items);
+  }
+
+  /** Rebuilds what stands on the floor. Cheap enough to call while dragging. */
+  setMission(mission: Mission): void {
+    disposeTree(this.items);
+    this.items.clear();
+    this.obstacleMeshes.clear();
     for (const o of mission.obstacles) this.addObstacle(o);
     this.addStart(mission);
     this.addBeacon(mission);
+  }
+
+  /** Arena item under the ray: an obstacle id, 'start' or 'target'. */
+  itemAt(ray: THREE.Raycaster): string | null {
+    for (const hit of ray.intersectObjects(this.items.children, true)) {
+      let o: THREE.Object3D | null = hit.object;
+      while (o && !o.userData.item) o = o.parent;
+      if (o) return o.userData.item as string;
+    }
+    return null;
   }
 
   private addObstacle(o: Obstacle): void {
@@ -127,17 +143,17 @@ export class Environment {
     if (o.style === 'pillar') {
       geometry = new THREE.CylinderGeometry(o.size.x / 2, o.size.x / 2, o.height, 16);
       geometry.rotateY(Math.PI / 2);
-      material = std(0x566170, 0.88, 0.05);
+      material = std(0x707a87, 0.85, 0.03);
     } else if (o.style === 'wall') {
       geometry = new THREE.BoxGeometry(o.size.x, o.height, o.size.y);
-      material = std(0x2a3644, 0.75, 0.25);
+      material = std(0x46505e, 0.6, 0.35);
     } else {
       const radius = Math.min(0.02, o.height / 5);
       geometry = new RoundedBoxGeometry(o.size.x, o.height, o.size.y, 3, radius);
       material = {
-        slab: std(0x6c7683, 0.92, 0.02),
-        debris: std(0x7a5a44, 0.8, 0.25),
-        crate: std(0x37506d, 0.55, 0.45),
+        slab: std(0x7f8792, 0.92, 0.02),
+        debris: std(0x7d5d42, 0.85, 0.05),
+        crate: std(0x33567b, 0.55, 0.35),
       }[o.style];
     }
     const m = new THREE.Mesh(geometry, material);
@@ -145,9 +161,19 @@ export class Environment {
     m.rotation.y = o.yaw;
     m.castShadow = o.style !== 'wall';
     m.receiveShadow = true;
-    this.group.add(m);
+    if (o.style !== 'wall') m.userData.item = o.id;
+    this.items.add(m);
     this.obstacleMeshes.set(o.id, m);
 
+    if (o.style === 'wall') {
+      // Pale coping makes the arena edge readable against the dark surround.
+      const cap = new THREE.Mesh(
+        new THREE.BoxGeometry(o.size.x, 0.012, o.size.y),
+        std(0x65758a, 0.5, 0.4),
+      );
+      cap.position.y = o.height / 2 + 0.006;
+      m.add(cap);
+    }
     if (o.style === 'slab') this.addRebar(m, o);
     if (o.style === 'crate') {
       for (const y of [-0.3, 0.3]) {
@@ -194,18 +220,33 @@ export class Environment {
 
   private addStart(mission: Mission): void {
     const { x, y } = mission.start;
-    const pad = new THREE.LineSegments(
-      new THREE.EdgesGeometry(new THREE.PlaneGeometry(0.8, 0.7)),
-      new THREE.LineBasicMaterial({ color: 0x3d8bff, transparent: true, opacity: 0.8 }),
+    const g = new THREE.Group();
+    g.userData.item = 'start';
+    g.position.set(x, 0.004, -y);
+    g.rotation.y = mission.start.th;
+    const pad = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.86, 0.72),
+      new THREE.MeshBasicMaterial({
+        color: 0x2a6fe8,
+        transparent: true,
+        opacity: 0.05,
+        depthWrite: false,
+      }),
     );
     pad.rotation.x = -Math.PI / 2;
-    pad.position.set(x, 0.004, -y);
-    this.group.add(pad);
+    const edge = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.PlaneGeometry(0.86, 0.72)),
+      new THREE.LineBasicMaterial({ color: 0x5b9bff }),
+    );
+    edge.rotation.x = -Math.PI / 2;
+    g.add(pad, edge);
+    this.items.add(g);
   }
 
   private addBeacon(mission: Mission): void {
     const { x, y, radius } = mission.target;
-    const g = this.beacon;
+    const g = new THREE.Group();
+    g.userData.item = 'target';
     g.position.set(x, 0, -y);
     const flat = (inner: number, outer: number, opacity: number) => {
       const m = new THREE.Mesh(
@@ -250,10 +291,10 @@ export class Environment {
     light.position.y = 0.35;
     g.add(puck, lamp, shaft, light);
     this.ring.userData.radius = radius;
-    this.group.add(g);
+    this.items.add(g);
   }
 
-  update(time: number, contactId: string | null): void {
+  update(time: number, contactId: string | null, selected: string | null): void {
     if (this.ring) {
       const phase = (time * 0.4) % 1;
       const s = this.ring.userData.radius * (0.25 + phase * 0.75);
@@ -262,20 +303,24 @@ export class Environment {
     }
     for (const [id, m] of this.obstacleMeshes) {
       const mat = m.material as THREE.MeshStandardMaterial;
-      mat.emissive.set(id === contactId ? 0xc0261f : 0x000000);
-      mat.emissiveIntensity = 0.7;
+      mat.emissive.set(id === contactId ? 0xc0261f : id === selected ? 0x1d6fd0 : 0x000000);
+      mat.emissiveIntensity = 0.6;
     }
   }
 
   dispose(): void {
-    this.group.traverse((o) => {
-      if (!(o instanceof THREE.Mesh || o instanceof THREE.LineSegments)) return;
-      o.geometry.dispose();
-      const mat = o.material as THREE.Material & { map?: THREE.Texture | null };
-      mat.map?.dispose();
-      mat.dispose();
-    });
+    disposeTree(this.group);
   }
+}
+
+function disposeTree(root: THREE.Object3D): void {
+  root.traverse((o) => {
+    if (!(o instanceof THREE.Mesh || o instanceof THREE.LineSegments)) return;
+    o.geometry.dispose();
+    const mat = o.material as THREE.Material & { map?: THREE.Texture | null };
+    mat.map?.dispose();
+    mat.dispose();
+  });
 }
 
 function std(color: number, roughness: number, metalness: number): THREE.MeshStandardMaterial {

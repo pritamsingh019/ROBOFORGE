@@ -1,0 +1,78 @@
+// Drives the production build (dist/) in Chromium. Every file starts its own
+// server on a free port, so the files can run at the same time.
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { after, before } from 'node:test';
+import { preview } from 'vite';
+
+// `require` also finds a globally installed Playwright.
+const { chromium } = createRequire(import.meta.url)('playwright');
+
+let server, browser, origin;
+
+before(async () => {
+  server = await preview({ preview: { port: 4300, host: '127.0.0.1' }, logLevel: 'error' });
+  origin = `http://127.0.0.1:${server.httpServer.address().port}`;
+  browser = await chromium.launch();
+});
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+/** Opens the app in a fresh profile. Page errors and requests to other hosts fail the test. */
+export async function openApp({ width = 1366, height = 768 } = {}) {
+  const context = await browser.newContext({ viewport: { width, height }, acceptDownloads: true });
+  const page = await context.newPage();
+  page.setDefaultTimeout(20_000);
+  const problems = [];
+  page.on('pageerror', (e) => problems.push(String(e)));
+  page.on('console', (m) => m.type() === 'error' && problems.push(m.text()));
+  await context.route(
+    (url) => url.protocol.startsWith('http') && url.origin !== origin,
+    (route) => {
+      problems.push(`External request: ${route.request().url()}`);
+      return route.abort();
+    },
+  );
+  await page.goto(origin);
+
+  const button = (name) => page.getByRole('button', { name, exact: true });
+  const app = {
+    page,
+    context,
+    button,
+    stage: (name) =>
+      page.getByRole('navigation').getByRole('button', { name, exact: true }).click(),
+    part: (name) => page.getByRole('tab', { name, exact: true }).click(),
+    async set(label, value) {
+      const field = page.getByRole('textbox', { name: label, exact: true });
+      await field.fill(String(value));
+      await field.press('Enter');
+    },
+    /** Text of the value beside a label in any definition list. */
+    row: (label) =>
+      page
+        .locator('dl.rows > div')
+        .filter({ has: page.locator('dt', { hasText: new RegExp(`^${escape(label)}$`) }) })
+        .locator('dd')
+        .first()
+        .innerText(),
+    number: async (label) => parseFloat(await app.row(label)),
+    /** Runs the draft at 8× and returns the verdict text. */
+    async run(start = 'Run experiment') {
+      await button(start).click();
+      await button('8×').click();
+      const verdict = page.locator('.verdict');
+      await verdict.waitFor({ timeout: 60_000 });
+      return verdict.innerText();
+    },
+    async close() {
+      assert.deepEqual(problems, []);
+      await context.close();
+    },
+  };
+  return app;
+}
+
+const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

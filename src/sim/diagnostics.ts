@@ -1,13 +1,10 @@
 import type { Block, Frame, Obstacle, Recording, RobotConfig, SimEvent } from './types';
-import {
-  BEAM_ANGLES_DEG,
-  bodyExtents,
-  brakingDistance,
-  footprint,
-  maxAcceleration,
-} from './kinematics';
+import { bodyExtents, brakingDistance, driveModel, footprint } from './kinematics';
 import { deg, dist, polyGap, rad } from './geometry';
+import { tightestClearance } from './metrics';
+import { sensorSpec } from './registry';
 import { runMission, sense } from './simulation';
+import { inSector } from './validation';
 
 /**
  * Forensic analysis of a finished recording. Every rule reads recorded frames
@@ -60,7 +57,6 @@ const roundDown = (v: number, step: number) =>
   Number((Math.floor(v / step + 1e-9) * step).toFixed(3));
 
 const SAFETY_MARGIN = 0.1;
-export const MAX_SENSOR_RANGE = 2;
 /** Heading error attributed to wheel mismatch before it counts as a cause. */
 const DRIFT_LIMIT_DEG = 5;
 
@@ -142,7 +138,6 @@ function findDetection(rec: Recording, c: EventOf<'collision'>): Detection | nul
 }
 
 function impactEvidence(rec: Recording, c: EventOf<'collision'>): Evidence[] {
-  const f = rec.frames[c.frame]!;
   return [
     {
       label: 'Impact',
@@ -152,7 +147,7 @@ function impactEvidence(rec: Recording, c: EventOf<'collision'>): Evidence[] {
     },
     {
       label: 'Wheel speeds at impact',
-      value: `L ${f.vl.toFixed(2)} / R ${f.vr.toFixed(2)} m/s`,
+      value: `L ${c.vl.toFixed(2)} / R ${c.vr.toFixed(2)} m/s`,
       source: 'recorded',
       t: c.t,
     },
@@ -170,8 +165,7 @@ function explainCollision(rec: Recording, c: EventOf<'collision'>): Diagnosis {
   );
   if (drivenSince.length > 0) return bypassTooShort(rec, c, detection.reacted);
   const block = findBlock(rec.program, rec.frames[c.frame]!.blockId);
-  const f = rec.frames[c.frame]!;
-  const pivoting = block?.kind === 'turn' && f.vl * f.vr <= 0;
+  const pivoting = block?.kind === 'turn' && c.vl * c.vr <= 0;
   return pivoting
     ? pivotClearance(rec, c, detection.reacted)
     : lateDetection(rec, c, detection.first, detection.reacted);
@@ -181,9 +175,9 @@ function explainCollision(rec: Recording, c: EventOf<'collision'>): Diagnosis {
 function requiredRange(rec: Recording, speed: number): number {
   const r = rec.robot;
   const body = bodyExtents(r);
-  const pivotAllowance = Math.hypot(body.front, body.halfWidth) - body.front;
+  const pivotAllowance = body.pivotRadius - body.front;
   return (
-    brakingDistance(speed, maxAcceleration(r)) +
+    brakingDistance(speed, driveModel(r).brake) +
     pollSpacing(rec) +
     pivotAllowance +
     Math.max(0, body.front - r.sensorX) +
@@ -205,10 +199,22 @@ function pollSpacing(rec: Recording): number {
 }
 
 /** Prefers a longer range; falls back to slowing down if no sensor reaches that far. */
-function stoppingFix(rec: Recording, speed: number) {
+function stoppingFix(
+  rec: Recording,
+  speed: number,
+  reacted: EventOf<'condition'>,
+): { patch?: Partial<RobotConfig>; text: string } {
   const { robot } = rec;
+  const check = findBlock(rec.program, reacted.blockId);
+  const needed = roundUp(requiredRange(rec, speed), 0.05);
+  if (check?.kind === 'ifObstacle' && check.within !== null && check.within < robot.sensorRange) {
+    return {
+      text: `The IF OBSTACLE block ignores anything beyond ${m(check.within)}. Raise its distance to at least ${m(needed)}, or reduce speed.`,
+    };
+  }
   const range = roundUp(Math.max(requiredRange(rec, speed), robot.sensorRange + 0.05), 0.05);
-  if (range <= MAX_SENSOR_RANGE) {
+  const longest = sensorSpec(robot.sensor).maxRange;
+  if (range <= longest) {
     return {
       patch: { sensorRange: range },
       text: `Increase sensor range from ${m(robot.sensorRange)} to at least ${m(range)}, or reduce speed or payload until the stopping distance fits the range you have.`,
@@ -217,16 +223,16 @@ function stoppingFix(rec: Recording, speed: number) {
   const factor = Math.sqrt(
     Math.max(
       0.05,
-      (MAX_SENSOR_RANGE - requiredRange(rec, 0)) / brakingDistance(speed, maxAcceleration(robot)),
+      (longest - requiredRange(rec, 0)) / brakingDistance(speed, driveModel(robot).brake),
     ),
   );
   return {
     patch: {
-      sensorRange: MAX_SENSOR_RANGE,
+      sensorRange: longest,
       leftRpm: roundDown(robot.leftRpm * factor, 1),
       rightRpm: roundDown(robot.rightRpm * factor, 1),
     },
-    text: `Stopping from ${mps(speed)} needs more than the ${m(MAX_SENSOR_RANGE)} maximum sensor range. Use maximum range and lower both motor speeds.`,
+    text: `Stopping from ${mps(speed)} needs more than the ${m(longest)} maximum sensor range. Use maximum range and lower both motor speeds.`,
   };
 }
 
@@ -238,7 +244,7 @@ function measuredBraking(
 ): Evidence[] {
   if (to.t <= from.t) return [];
   const [a, b] = [rec.frames[from.frame]!, rec.frames[to.frame]!];
-  const slowed = (a.vl + a.vr - b.vl - b.vr) / 2;
+  const slowed = (a.vl + a.vr - to.vl - to.vr) / 2;
   return [
     {
       label: 'Measured deceleration',
@@ -258,10 +264,10 @@ function lateDetection(
   const o = obstacleOf(rec, c.obstacleId);
   const f = rec.frames[reacted.frame]!;
   const speed = (f.vl + f.vr) / 2;
-  const accel = maxAcceleration(rec.robot);
+  const accel = driveModel(rec.robot).brake;
   const braking = brakingDistance(speed, accel);
   const gap = polyGap(footprint(rec.robot, f), o.poly).gap;
-  const fix = stoppingFix(rec, speed);
+  const fix = stoppingFix(rec, speed, reacted);
   return {
     code: 'LATE_DETECTION',
     severity: 'critical',
@@ -287,7 +293,7 @@ function lateDetection(
       formula: `d = v² / 2a = ${speed.toFixed(2)}² / (2 × ${accel.toFixed(2)}) = ${m(braking)}`,
     },
     corrective: fix.text,
-    patch: fix.patch,
+    ...(fix.patch && { patch: fix.patch }),
     followUp:
       'Keep the original sensor range and halve both motor speeds instead. Predict the new stopping distance first: it should fall to a quarter.',
   };
@@ -301,10 +307,10 @@ function pivotClearance(
   const o = obstacleOf(rec, c.obstacleId);
   const f = rec.frames[c.frame]!;
   const body = bodyExtents(rec.robot);
-  const radius = Math.hypot(body.front, body.halfWidth);
+  const radius = body.pivotRadius;
   const center = polyGap([f, f], o.poly).gap;
   const r = rec.frames[reacted.frame]!;
-  const fix = stoppingFix(rec, (r.vl + r.vr) / 2);
+  const fix = stoppingFix(rec, (r.vl + r.vr) / 2, reacted);
   return {
     code: 'PIVOT_CLEARANCE',
     severity: 'critical',
@@ -325,10 +331,10 @@ function pivotClearance(
     principle: {
       name: 'Swept volume',
       text: 'A rectangular body needs more room to rotate than to sit still. Clearance has to be planned for the circle its furthest corner traces.',
-      formula: `R = √(front² + half-width²) = √(${body.front.toFixed(2)}² + ${body.halfWidth.toFixed(2)}²) = ${m(radius)}`,
+      formula: `R = distance from axle centre to furthest corner = ${m(radius)}`,
     },
     corrective: fix.text,
-    patch: fix.patch,
+    ...(fix.patch && { patch: fix.patch }),
     followUp:
       'Shorten the chassis or move a front payload to the deck, then rerun with the original range.',
   };
@@ -342,6 +348,9 @@ function bypassTooShort(
   const o = obstacleOf(rec, c.obstacleId);
   const a = rec.frames[reacted.frame]!;
   const b = rec.frames[c.frame]!;
+  // What the sensor saw on the tick the check was evaluated.
+  const seen = (rec.frames[reacted.frame - 1] ?? a).nearest.id;
+  const other = seen !== null && seen !== c.obstacleId ? obstacleOf(rec, seen) : null;
   return {
     code: 'BYPASS_TOO_SHORT',
     severity: 'critical',
@@ -350,7 +359,7 @@ function bypassTooShort(
     evidence: [
       {
         label: 'Program reacted',
-        value: 'Obstacle check returned true',
+        value: other ? `Avoiding ${other.label}` : 'Obstacle check returned true',
         source: 'recorded',
         t: reacted.t,
       },
@@ -362,13 +371,16 @@ function bypassTooShort(
       { label: 'Body width', value: m(bodyExtents(rec.robot).halfWidth * 2), source: 'derived' },
       ...impactEvidence(rec, c),
     ],
-    rootCause: `The program detected an obstacle and began its avoidance branch, but the drive that followed carried the body into ${o.label}.`,
+    rootCause: other
+      ? `The program began avoiding ${other.label}, and the manoeuvre carried the body into ${o.label} instead. The branch assumes that side is free without checking it.`
+      : `The program detected an obstacle and began its avoidance branch, but the drive that followed carried the body into ${o.label}.`,
     principle: {
       name: 'Configuration-space clearance',
       text: 'A path is clear only if the obstacle, grown by the robot half-width, does not touch it. A sidestep has to cover the exposed obstacle width plus half the body width.',
     },
-    corrective:
-      'Adjust the turn angle or drive distance in the IF OBSTACLE branch so the sidestep clears the obstacle by more than half the body width.',
+    corrective: other
+      ? 'Turn the other way in the IF OBSTACLE branch, or check that side with a second IF OBSTACLE before turning.'
+      : 'Adjust the turn angle or drive distance in the IF OBSTACLE branch so the sidestep clears the obstacle by more than half the body width.',
     followUp:
       'Change only the sidestep distance in 0.1 m steps and find the smallest value that clears.',
   };
@@ -480,7 +492,8 @@ function explainUndetected(rec: Recording, c: EventOf<'collision'>): Diagnosis {
     };
   }
 
-  const inFan = Math.abs(c.bearingDeg - robot.sensorYawDeg) <= BEAM_ANGLES_DEG.at(-1)!;
+  const beams = sensorSpec(robot.sensor).beams;
+  const inFan = Math.abs(c.bearingDeg - robot.sensorYawDeg) <= beams.at(-1)!;
   return {
     code: 'BLIND_SPOT',
     severity: 'critical',
@@ -496,7 +509,7 @@ function explainUndetected(rec: Recording, c: EventOf<'collision'>): Diagnosis {
       },
       {
         label: 'Field of view',
-        value: `${robot.sensorYawDeg + BEAM_ANGLES_DEG[0]}° to ${robot.sensorYawDeg + BEAM_ANGLES_DEG.at(-1)!}°`,
+        value: `${robot.sensorYawDeg + beams[0]!}° to ${robot.sensorYawDeg + beams.at(-1)!}°`,
         source: 'derived',
       },
       ...impactEvidence(rec, c),
@@ -520,21 +533,31 @@ function explainUndetected(rec: Recording, c: EventOf<'collision'>): Diagnosis {
 function offPathTrigger(rec: Recording): Diagnosis | null {
   const { robot } = rec;
   const { halfWidth } = bodyExtents(robot);
+  const { beams } = sensorSpec(robot.sensor);
   for (const e of ofType(rec, 'condition')) {
-    if (!e.result) continue;
-    const f = rec.frames[e.frame]!;
-    const offsets = f.rays.flatMap((r, i) =>
-      r.d === null
-        ? []
-        : [robot.sensorY + r.d * Math.sin(rad(robot.sensorYawDeg + BEAM_ANGLES_DEG[i]!))],
-    );
-    const lateral = Math.min(...offsets.map(Math.abs));
-    if (offsets.length === 0 || lateral <= halfWidth) continue;
+    const block = findBlock(rec.program, e.blockId);
+    if (!e.result || block?.kind !== 'ifObstacle') continue;
+    // Checks aimed sideways are meant to see things beside the path.
+    if (block.sector === 'left' || block.sector === 'right') continue;
+    const f = rec.frames[e.frame - 1] ?? rec.frames[e.frame]!;
+    const returns = f.rays.flatMap((r, i) => {
+      const angle = beams[i]! + robot.sensorYawDeg;
+      const counts =
+        inSector(block.sector, angle) && (block.within ?? Infinity) >= (r.d ?? Infinity);
+      return r.d !== null && r.id !== null && counts
+        ? [{ id: r.id, angle, lateral: Math.abs(robot.sensorY + r.d * Math.sin(rad(angle))) }]
+        : [];
+    });
+    if (returns.length === 0) continue;
+    const closest = returns.reduce((a, b) => (b.lateral < a.lateral ? b : a));
+    const lateral = closest.lateral;
+    if (lateral <= halfWidth) continue;
 
-    const o = obstacleOf(rec, f.nearest.id!);
+    const o = obstacleOf(rec, closest.id);
     const speed = Math.max(...rec.frames.map((x) => (x.vl + x.vr) / 2));
     const range = roundUp(requiredRange(rec, speed), 0.05);
-    const shorten = range < robot.sensorRange;
+    const wide = Math.abs(closest.angle) > 25;
+    const shorten = !wide && range < robot.sensorRange;
     return {
       code: 'OFF_PATH_TRIGGER',
       severity: 'critical',
@@ -543,7 +566,7 @@ function offPathTrigger(rec: Recording): Diagnosis | null {
       evidence: [
         {
           label: 'Avoidance triggered',
-          value: `${o.label} at ${m(e.distance ?? 0)}`,
+          value: `${o.label} at ${m(e.distance ?? 0)}, beam ${closest.angle}°`,
           source: 'recorded',
           t: e.t,
         },
@@ -560,12 +583,14 @@ function offPathTrigger(rec: Recording): Diagnosis | null {
       rootCause: `At ${sec(e.t)} the only returns came from ${o.label}, ${m(lateral)} to the side of the centreline. The body needs ${m(halfWidth)}, so driving straight would have cleared it. The program treated it as blocking and left the planned route.`,
       principle: {
         name: 'Detection corridor',
-        text: 'An angled beam covers more sideways distance the further it reaches. Too much range is as harmful as too little: the sensor starts reporting objects beside the path.',
-        formula: `lateral reach = r · sin(20°) = ${m(robot.sensorRange * Math.sin(rad(20)))}`,
+        text: 'An angled beam covers more sideways distance the further it reaches. Too much coverage is as harmful as too little: the sensor starts reporting objects beside the path.',
+        formula: `lateral reach = r · sin(${Math.abs(closest.angle)}°) = ${m(robot.sensorRange * Math.abs(Math.sin(rad(closest.angle))))}`,
       },
-      corrective: shorten
-        ? `Reduce sensor range from ${m(robot.sensorRange)} to about ${m(range)}: enough to stop at this speed, without watching the sides.`
-        : 'Reduce speed so a shorter sensor range is sufficient, then shorten the range.',
+      corrective: wide
+        ? 'Set the IF OBSTACLE block to look “ahead” only, so side beams do not trigger avoidance.'
+        : shorten
+          ? `Reduce sensor range from ${m(robot.sensorRange)} to about ${m(range)}: enough to stop at this speed, without watching the sides.`
+          : 'Reduce speed so a shorter sensor range is sufficient, then shorten the range.',
       ...(shorten && { patch: { sensorRange: range } }),
       followUp:
         'Find the shortest and longest ranges that still pass. The gap between them is the operating window of this design.',
@@ -725,14 +750,7 @@ function timeLimit(rec: Recording): Diagnosis {
 }
 
 function cleanRun(rec: Recording): Diagnosis {
-  let tightest = { gap: Infinity, frame: rec.frames[0]!, label: '' };
-  for (const f of rec.frames) {
-    const body = footprint(rec.robot, f);
-    for (const o of rec.mission.obstacles) {
-      const { gap } = polyGap(body, o.poly);
-      if (gap < tightest.gap) tightest = { gap, frame: f, label: o.label };
-    }
-  }
+  const tightest = tightestClearance(rec);
   const last = rec.frames.at(-1)!;
   return {
     code: 'CLEAN_RUN',
@@ -746,7 +764,7 @@ function cleanRun(rec: Recording): Diagnosis {
         label: 'Tightest clearance',
         value: `${m(tightest.gap)} to ${tightest.label}`,
         source: 'derived',
-        t: tightest.frame.t,
+        t: tightest.t,
       },
     ],
     rootCause:

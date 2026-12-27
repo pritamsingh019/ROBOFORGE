@@ -4,6 +4,10 @@ import { boxPoly, rad } from './geometry';
 const WALL = 0.12;
 
 export const BASE_ROBOT: RobotConfig = {
+  chassis: 'plate',
+  motor: 'standard',
+  sensor: 'tof5',
+  battery: 'standard',
   wheelDiameter: 0.12,
   wheelbase: 0.34,
   leftRpm: 80,
@@ -19,11 +23,12 @@ export const BASE_ROBOT: RobotConfig = {
   payloadMount: 'deck',
   leftDriveFitted: true,
   rightDriveFitted: true,
+  batteryFitted: true,
   sensorFitted: true,
   payloadFitted: true,
 };
 
-function box(
+export function box(
   id: string,
   label: string,
   style: ObstacleStyle,
@@ -39,7 +44,7 @@ function box(
 }
 
 /** Pillars collide as regular 16-gons, matching the rendered mesh. */
-function pillar(id: string, label: string, x: number, y: number, radius: number): Obstacle {
+export function pillar(id: string, label: string, x: number, y: number, radius: number): Obstacle {
   const poly = Array.from({ length: 16 }, (_, i) => {
     const a = (i / 16) * Math.PI * 2;
     return { x: x + radius * Math.cos(a), y: y + radius * Math.sin(a) };
@@ -48,7 +53,7 @@ function pillar(id: string, label: string, x: number, y: number, radius: number)
   return { id, label, style: 'pillar', poly, height: 1.1, center: { x, y }, size, yaw: 0 };
 }
 
-function walls(w: number, d: number): Obstacle[] {
+export function walls(w: number, d: number): Obstacle[] {
   const h = 0.4;
   return [
     box('wall-s', 'South wall', 'wall', [w / 2, -WALL / 2], [w + 2 * WALL, WALL], h),
@@ -59,16 +64,18 @@ function walls(w: number, d: number): Obstacle[] {
 }
 
 /** Sense, sidestep left, resume heading. The standard reactive bypass. */
-function bypassProgram(sidestep: number, passes: number): Program {
+function bypassProgram(sidestep: number): Program {
   return [
     {
       id: 'loop',
       kind: 'repeat',
-      count: passes,
+      count: null,
       body: [
         {
           id: 'check',
           kind: 'ifObstacle',
+          sector: 'any',
+          within: null,
           then: [
             { id: 'halt', kind: 'stop' },
             { id: 'left', kind: 'turn', angleDeg: 90 },
@@ -117,10 +124,10 @@ export const MISSIONS: Mission[] = [
       ...BASE_ROBOT,
       leftRpm: 110,
       rightRpm: 110,
-      sensorRange: 0.4,
+      sensorRange: 0.3,
       payloadMass: 6,
     },
-    defaultProgram: bypassProgram(0.85, 90),
+    defaultProgram: bypassProgram(0.85),
   },
   {
     id: 'debris',
@@ -151,7 +158,7 @@ export const MISSIONS: Mission[] = [
     timeLimit: 90,
     contactLimit: 3,
     defaultRobot: { ...BASE_ROBOT, sensorHeight: 0.26 },
-    defaultProgram: bypassProgram(0.9, 90),
+    defaultProgram: bypassProgram(0.9),
   },
   {
     id: 'alignment',
@@ -180,6 +187,34 @@ export const MISSIONS: Mission[] = [
       { id: 'transit', kind: 'forward', distance: 6.2 },
       { id: 'park', kind: 'stop' },
     ],
+  },
+  {
+    id: 'blocked',
+    name: 'Blocked Side',
+    brief:
+      'A slab has fallen against the north wall. The starter program always avoids obstacles to the left, and here the left is a dead end.',
+    objective: 'Reach the beacon with zero contact.',
+    focus: 'Program logic and direction of avoidance',
+    bounds: { width: 7, depth: 4.6 },
+    start: { x: 0.7, y: 2.6, th: 0 },
+    target: { x: 6.2, y: 1.4, radius: 0.4 },
+    obstacles: [
+      ...walls(7, 4.6),
+      box('slab-d', 'Slab D', 'slab', [3.1, 3.3], [0.4, 2.55], 0.5),
+      pillar('pillar-6', 'Pillar 6', 4.8, 2.7, 0.17),
+      box('debris-4', 'Debris 4', 'debris', [4.4, 0.45], [0.7, 0.4], 0.2, 12),
+      box('crate-4', 'Parts crate', 'crate', [1.1, 0.5], [0.5, 0.5], 0.42, 18),
+    ],
+    referenceRoute: [
+      { x: 0.7, y: 2.6 },
+      { x: 2.2, y: 2.6 },
+      { x: 2.2, y: 1.4 },
+      { x: 6.2, y: 1.4 },
+    ],
+    timeLimit: 90,
+    contactLimit: 3,
+    defaultRobot: { ...BASE_ROBOT, sensorRange: 0.8 },
+    defaultProgram: bypassProgram(1.2),
   },
 ];
 

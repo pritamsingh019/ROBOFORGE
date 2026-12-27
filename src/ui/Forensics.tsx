@@ -4,6 +4,10 @@ import type { Recording, SimEvent } from '../sim/types';
 import { useLab } from '../state/store';
 import { OUTCOME } from './labels';
 import { BLOCK_NAMES } from './Telemetry';
+import { reviewPrediction } from '../learning/prediction';
+import { PREDICTION } from './labels';
+import { download } from './common';
+import { recordingToCsv } from '../state/project';
 
 export function NoRecording({ what }: { what: string }) {
   const setStage = useLab((s) => s.setStage);
@@ -46,6 +50,8 @@ export function ForensicsPanel() {
         </div>
       )}
       {current && <Finding d={current} />}
+      <PredictionSection />
+      <Reflection />
       <EventLog recording={recording} />
     </>
   );
@@ -99,8 +105,7 @@ function Finding({ d }: { d: Diagnosis }) {
           <button
             className="primary"
             onClick={() => {
-              applyCorrection({});
-              setStage('program');
+              applyCorrection({}, 'program');
             }}
           >
             Edit this program
@@ -109,6 +114,76 @@ function Finding({ d }: { d: Diagnosis }) {
         <button onClick={() => setStage('optimize')}>Compare runs</button>
       </div>
     </article>
+  );
+}
+
+function PredictionSection() {
+  const run = useLab((s) => s.runs.find((r) => r.id === s.activeRunId));
+  const review = run && reviewPrediction(run);
+  if (!run || !review) return null;
+  return (
+    <section>
+      <h2>Prediction against result</h2>
+      <p>
+        You predicted “{PREDICTION[run.prediction!.outcome].short}”. The run{' '}
+        <strong className={review.matched ? 'good' : 'bad'}>
+          {review.matched ? 'agreed' : 'disagreed'}
+        </strong>
+        .
+      </p>
+      {review.estimates.length > 0 && (
+        <table className="data">
+          <thead>
+            <tr>
+              <th />
+              <th>Predicted</th>
+              <th>Measured</th>
+              <th>Error</th>
+            </tr>
+          </thead>
+          <tbody>
+            {review.estimates.map((e) => (
+              <tr key={e.label}>
+                <th>{e.label}</th>
+                <td>
+                  {e.predicted.toFixed(1)} {e.unit}
+                </td>
+                <td>
+                  {e.measured.toFixed(1)} {e.unit}
+                </td>
+                <td>
+                  {e.predicted >= e.measured ? '+' : '−'}
+                  {Math.abs(e.predicted - e.measured).toFixed(1)} {e.unit}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {review.explanation.map((t) => (
+        <p key={t}>{t}</p>
+      ))}
+    </section>
+  );
+}
+
+function Reflection() {
+  const run = useLab((s) => s.runs.find((r) => r.id === s.activeRunId));
+  const reflect = useLab((s) => s.reflect);
+  if (!run) return null;
+  return (
+    <section>
+      <label className="stacked">
+        <h2>Your conclusion</h2>
+        What did this run show, and what would you test next?
+        <textarea
+          rows={3}
+          maxLength={600}
+          value={run.reflection}
+          onChange={(e) => reflect(run.id, e.target.value)}
+        />
+      </label>
+    </section>
   );
 }
 
@@ -175,6 +250,11 @@ function EventLog({ recording }: { recording: Recording }) {
           );
         })}
       </ol>
+      <div className="actions inline">
+        <button onClick={() => download('recording.csv', recordingToCsv(recording), 'text/csv')}>
+          Export recording as CSV
+        </button>
+      </div>
     </section>
   );
 }

@@ -3,17 +3,87 @@ import type { Frame, Recording, SimEvent } from '../sim/types';
 import { findBlock } from '../sim/diagnostics';
 import { frameAt } from '../state/frames';
 import { useLab } from '../state/store';
+import { effectiveRange } from '../sim/kinematics';
 import { BLOCK_NAMES } from './Telemetry';
+import { IconButton, Segmented } from './common';
+import { Icon } from './icons';
+
+const SPEEDS = ['0.5', '1', '2', '4', '8'] as const;
+
+export function TimelineDock() {
+  const status = useLab((s) => s.status);
+  const replaying = useLab((s) => s.replaying);
+  const speed = useLab((s) => s.speed);
+  const cursor = useLab((s) => s.cursor);
+  const recording = useLab((s) => s.recording);
+  const { togglePause, stepOnce, toggleReplay, setSpeed, seek } = useLab.getState();
+  const active = status === 'running' || status === 'paused';
+  const finished = status === 'finished';
+  const jump = (direction: 1 | -1) => {
+    const times = recording!.events.filter((e) => marker(e)).map((e) => e.t);
+    const next =
+      direction > 0
+        ? times.find((t) => t > cursor + 0.005)
+        : times.findLast((t) => t < cursor - 0.005);
+    seek(next ?? (direction > 0 ? recording!.frames.at(-1)!.t : 0));
+  };
+  return (
+    <section className="timeline-dock" aria-label="Simulation timeline">
+      <div className="transport">
+        <output>
+          {cursor.toFixed(2)}
+          <small> s</small>
+        </output>
+        <div className="buttons">
+          {active ? (
+            <>
+              <button className="primary" onClick={togglePause}>
+                <Icon name={status === 'running' ? 'pause' : 'play'} size={16} />
+                {status === 'running' ? 'Pause' : 'Resume'}
+              </button>
+              <IconButton
+                icon="step"
+                label="Advance 0.1 s"
+                disabled={status !== 'paused'}
+                onClick={stepOnce}
+              />
+            </>
+          ) : (
+            <>
+              <button disabled={!finished} onClick={toggleReplay}>
+                <Icon name={replaying ? 'pause' : 'replay'} size={16} />
+                {replaying ? 'Pause' : 'Replay'}
+              </button>
+              <button disabled={!finished} onClick={() => jump(-1)}>
+                Previous event
+              </button>
+              <button disabled={!finished} onClick={() => jump(1)}>
+                Next event
+              </button>
+            </>
+          )}
+        </div>
+        <Segmented
+          label="Playback speed"
+          value={String(speed)}
+          options={SPEEDS.map((v) => ({ value: v as string, label: `${v}×` }))}
+          onChange={(v) => setSpeed(Number(v))}
+        />
+      </div>
+      <Timeline />
+    </section>
+  );
+}
 
 const LANES = { program: [0, 22], range: [30, 74], wheels: [82, 126] } as const;
 const HEIGHT = 142;
 const COLOR = {
-  grid: '#1c2735',
-  text: '#8494a8',
-  left: '#2a6fe8',
+  grid: '#2a3340',
+  text: '#a3b1c2',
+  left: '#4b8dff',
   right: '#1fb5a8',
   range: '#c3cfdd',
-  block: { motion: '#1f3350', turn: '#1b3f48', halt: '#2a2f38' },
+  block: { motion: '#28466f', turn: '#1f5159', halt: '#3a424e' },
 };
 
 /** Time axis end: the run's length once finished, otherwise growing in steps. */
@@ -23,7 +93,7 @@ function horizon(rec: Recording | null): number {
   return Math.max(12, Math.ceil((t + 2) / 8) * 8);
 }
 
-export function Timeline() {
+function Timeline() {
   const recording = useLab((s) => s.recording);
   const cursor = useLab((s) => s.cursor);
   const finished = useLab((s) => s.status === 'finished');
@@ -62,7 +132,7 @@ export function Timeline() {
         <span style={{ top: LANES.program[0] + 3 }}>Program</span>
         <span style={{ top: LANES.range[0] }}>
           Sensor range
-          <small>{recording ? `0–${recording.robot.sensorRange} m` : 'm'}</small>
+          <small>{recording ? `0–${effectiveRange(recording.robot)} m` : 'm'}</small>
         </span>
         <span style={{ top: LANES.wheels[0] }}>
           Wheel speed
@@ -163,7 +233,7 @@ function draw(canvas: HTMLCanvasElement, rec: Recording | null, width: number, e
   const g = canvas.getContext('2d');
   if (!g) return;
   g.scale(ratio, ratio);
-  g.font = '10px "IBM Plex Mono", monospace';
+  g.font = '12px "IBM Plex Mono", monospace';
   const x = (t: number) => (t / end) * width;
 
   const step = [0.5, 1, 2, 5, 10, 20].find((s) => (s / end) * width > 56) ?? 30;
@@ -205,7 +275,7 @@ function draw(canvas: HTMLCanvasElement, rec: Recording | null, width: number, e
       g.fillRect(x1, LANES.program[0], Math.max(1, w - 1), LANES.program[1] - LANES.program[0]);
       const label = BLOCK_NAMES[kind];
       if (g.measureText(label).width + 8 < w) {
-        g.fillStyle = '#c3cfdd';
+        g.fillStyle = '#e4ebf3';
         g.fillText(label, x1 + 5, 14);
       }
     }
@@ -213,7 +283,7 @@ function draw(canvas: HTMLCanvasElement, rec: Recording | null, width: number, e
   }
 
   const rangeY = (d: number) =>
-    LANES.range[1] - (d / rec.robot.sensorRange) * (LANES.range[1] - LANES.range[0]);
+    LANES.range[1] - (d / effectiveRange(rec.robot)) * (LANES.range[1] - LANES.range[0]);
   trace(g, frames, (f) => f.nearest.d, x, rangeY, COLOR.range);
   const scale = (LANES.wheels[1] - LANES.wheels[0]) / 2 / speedScale(rec);
   trace(

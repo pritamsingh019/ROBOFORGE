@@ -1,18 +1,22 @@
 import { useState } from 'react';
-import { missingDrives } from '../sim/kinematics';
-import { useLab, type PredictedOutcome } from '../state/store';
+import { predictionRecord } from '../learning/prediction';
+import { diffRobots } from '../sim/params';
+import { blocking, validateAll } from '../sim/validation';
+import { useLab, type PredictedOutcome, type Prediction } from '../state/store';
+import { Row } from './common';
 import { PREDICTION } from './labels';
-import { diffRobots } from './params';
 
 export function PredictPanel() {
   const prediction = useLab((s) => s.prediction);
   const setPrediction = useLab((s) => s.setPrediction);
   const run = useLab((s) => s.run);
-  const [timeText, setTimeText] = useState(prediction?.time?.toString() ?? '');
-  const last = useLab((s) => s.runs.findLast((r) => r.missionId === s.missionId));
+  const last = useLab((s) => s.runs.findLast((r) => r.mission.id === s.mission.id));
   const robot = useLab((s) => s.robot);
   const program = useLab((s) => s.program);
-  const missing = missingDrives(robot);
+  const runs = useLab((s) => s.runs);
+  const mission = useLab((s) => s.mission);
+  const record = predictionRecord(runs);
+  const problem = blocking(validateAll(robot, program, mission))[0];
   const changes = last ? diffRobots(last.robot, robot) : [];
   const programChanged = last && JSON.stringify(last.program) !== JSON.stringify(program);
 
@@ -26,7 +30,15 @@ export function PredictPanel() {
               key={o}
               role="radio"
               aria-checked={prediction?.outcome === o}
-              onClick={() => setPrediction({ reason: '', time: null, ...prediction, outcome: o })}
+              onClick={() =>
+                setPrediction({
+                  reason: '',
+                  time: null,
+                  distance: null,
+                  ...prediction,
+                  outcome: o,
+                })
+              }
             >
               <strong>{PREDICTION[o].label}</strong>
             </button>
@@ -45,25 +57,17 @@ export function PredictPanel() {
         </label>
       </section>
       <section>
-        <div className="estimate">
-          <span>Finishes after (optional)</span>
-          <span className="param">
-            <input
-              className="num"
-              inputMode="decimal"
-              aria-label="Estimated finish time in seconds"
-              disabled={!prediction}
-              value={timeText}
-              onChange={(e) => {
-                setTimeText(e.target.value);
-                const t = Number(e.target.value);
-                const time = e.target.value.trim() !== '' && t > 0 ? t : null;
-                if (prediction) setPrediction({ ...prediction, time });
-              }}
-            />
-            s
-          </span>
-        </div>
+        <h2>
+          Estimates <small>optional</small>
+        </h2>
+        <Estimate field="time" label="Finishes after" unit="s" />
+        <Estimate field="distance" label="Distance driven" unit="m" />
+      </section>
+      <section className="actions">
+        <button className="primary" disabled={!prediction || !!problem} onClick={run}>
+          Run and compare
+        </button>
+        {problem && <p className="bad">{problem.message}</p>}
       </section>
       {last && (
         <section>
@@ -92,12 +96,54 @@ export function PredictPanel() {
           )}
         </section>
       )}
-      <section className="actions">
-        <button className="primary" disabled={!prediction || missing.length > 0} onClick={run}>
-          Run experiment
-        </button>
-        {missing.length > 0 && <p className="warn">Fit the {missing.join(' and ')} first.</p>}
-      </section>
+      {record.made > 0 && (
+        <section>
+          <h2>Your predictions in this project</h2>
+          <dl className="rows">
+            <Row label="Outcome correct">
+              {record.correct} of {record.made}
+            </Row>
+            {record.meanTimeError !== null && (
+              <Row label="Average time error">
+                {record.meanTimeError.toFixed(1)} s over {record.timed}{' '}
+                {record.timed === 1 ? 'run' : 'runs'}
+              </Row>
+            )}
+          </dl>
+        </section>
+      )}
     </>
+  );
+}
+
+function Estimate(p: { field: 'time' | 'distance'; label: string; unit: string }) {
+  const prediction = useLab((s) => s.prediction);
+  const setPrediction = useLab((s) => s.setPrediction);
+  const [text, setText] = useState(prediction?.[p.field]?.toString() ?? '');
+  const n = Number(text);
+  const value = text.trim() !== '' && n > 0 && n <= 1000 ? n : null;
+  const invalid = text.trim() !== '' && value === null;
+  return (
+    <div className="estimate">
+      <span>{p.label}</span>
+      <span className="param">
+        <input
+          className="num"
+          inputMode="decimal"
+          aria-label={`${p.label}, ${p.unit}`}
+          aria-invalid={invalid}
+          disabled={!prediction}
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            const v = Number(e.target.value);
+            const next = e.target.value.trim() !== '' && v > 0 && v <= 1000 ? v : null;
+            if (prediction) setPrediction({ ...prediction, [p.field]: next } as Prediction);
+          }}
+        />
+        {p.unit}
+      </span>
+      {invalid && <span className="field-note bad">Enter a number above 0.</span>}
+    </div>
   );
 }

@@ -9,11 +9,12 @@ import type {
   RayReading,
   Recording,
   RobotConfig,
+  Sector,
   SimEvent,
   Vec2,
 } from './types';
 import {
-  clamp,
+  boundingRadius,
   deg,
   dist,
   polyGap,
@@ -24,13 +25,16 @@ import {
   toWorld,
 } from './geometry';
 import {
-  BEAM_ANGLES_DEG,
+  PLATFORM,
+  bodyExtents,
+  driveModel,
+  effectiveRange,
   footprint,
   integrate,
-  maxAcceleration,
-  missingDrives,
 } from './kinematics';
-import { Interpreter } from './interpreter';
+import { sensorSpec } from './registry';
+import { blocking, inSector, validateRobot } from './validation';
+import { Interpreter, type Controller, type ProgramEvent } from './interpreter';
 
 /** Fixed simulation timestep, seconds. Never tied to the display rate. */
 export const DT = 0.01;
@@ -65,15 +69,20 @@ export function sense(
   obstacles: Obstacle[],
   options: SenseOptions = {},
 ): RayReading[] {
-  if (!c.sensorFitted) return BEAM_ANGLES_DEG.map(() => NO_RETURN);
+  const { beams } = sensorSpec(c.sensor);
+  if (!c.sensorFitted) return beams.map(() => NO_RETURN);
   const origin = sensorPosition(c, pose);
-  return BEAM_ANGLES_DEG.map((beam) => {
+  const range = effectiveRange(c);
+  const near = obstacles.filter(
+    (o) => dist(origin, o.center) - boundingRadius(o.poly, o.center) <= range,
+  );
+  return beams.map((beam) => {
     const angle = pose.th + rad(c.sensorYawDeg + beam);
     let best: RayReading = NO_RETURN;
-    for (const o of obstacles) {
+    for (const o of near) {
       if (!options.ignoreHeight && o.height < c.sensorHeight) continue;
       const d = raycast(origin, angle, o.poly);
-      if (d !== null && d <= c.sensorRange && (best.d === null || d < best.d)) {
+      if (d !== null && d <= range && (best.d === null || d < best.d)) {
         best = { d, id: o.id };
       }
     }
@@ -84,6 +93,12 @@ export function sense(
 export function nearestReading(rays: RayReading[]): RayReading {
   return rays.reduce((a, b) => (b.d !== null && (a.d === null || b.d < a.d) ? b : a), NO_RETURN);
 }
+
+export type ControllerFactory = (
+  program: Program,
+  robot: RobotConfig,
+  emit: (e: ProgramEvent) => void,
+) => Controller;
 
 /**
  * One mission run. `step()` advances exactly one tick; the caller decides how
@@ -106,12 +121,19 @@ export class Simulation {
   private freeFor = 0;
   private collisions = 0;
   private pending: EventBody[] = [];
-  private readonly accel: number;
-  private readonly interpreter: Interpreter;
+  private energy = 0;
+  private readonly model: ReturnType<typeof driveModel>;
+  private readonly reach: number;
+  private readonly controller: Controller;
 
-  constructor(mission: Mission, robot: RobotConfig, program: Program) {
-    const missing = missingDrives(robot);
-    if (missing.length > 0) throw new Error(`Cannot simulate without the ${missing.join(' and ')}`);
+  constructor(
+    mission: Mission,
+    robot: RobotConfig,
+    program: Program,
+    createController: ControllerFactory = (p, r, emit) => new Interpreter(p, r, emit),
+  ) {
+    const [problem] = blocking(validateRobot(robot));
+    if (problem) throw new Error(`This rover cannot run: ${problem.message}`);
     this.recording = structuredClone({
       mission,
       robot,
@@ -121,8 +143,9 @@ export class Simulation {
       outcome: null,
     });
     this.pose = { ...mission.start };
-    this.accel = maxAcceleration(robot);
-    this.interpreter = new Interpreter(this.recording.program, this.recording.robot, (e) =>
+    this.model = driveModel(robot);
+    this.reach = bodyExtents(robot).pivotRadius;
+    this.controller = createController(this.recording.program, this.recording.robot, (e) =>
       this.pending.push(e),
     );
     this.pending.push({ type: 'mission-start' });
@@ -141,14 +164,14 @@ export class Simulation {
   step(): void {
     if (this.done) return;
     this.tick++;
-    this.cmd = this.interpreter.tick({
+    this.cmd = this.controller.tick({
       dt: DT,
       vl: this.vl,
       vr: this.vr,
       encL: this.encL,
       encR: this.encR,
-      obstacle: nearestReading(this.rays).d,
-      accel: this.accel,
+      range: (sector) => this.rangeIn(sector),
+      accel: this.model.brake,
     });
     this.drive();
     this.updateSensor();
@@ -161,23 +184,37 @@ export class Simulation {
     return this.recording;
   }
 
+  private rangeIn(sector: Sector): number | null {
+    const { robot } = this.recording;
+    const { beams } = sensorSpec(robot.sensor);
+    const rays = this.rays.filter((_, i) => inSector(sector, beams[i]! + robot.sensorYawDeg));
+    return nearestReading(rays).d;
+  }
+
   private drive(): void {
     const { robot, mission } = this.recording;
-    const dv = this.accel * DT;
-    this.vl += clamp(this.cmd.l - this.vl, -dv, dv);
-    this.vr += clamp(this.cmd.r - this.vr, -dv, dv);
-    // Encoders count wheel rotation, so they keep counting if a blocked robot slips.
-    this.encL += this.vl * DT;
-    this.encR += this.vr * DT;
-
-    const next = integrate(this.pose, this.vl, this.vr, robot.wheelbase, DT);
+    const vl = this.model.ramp(this.vl, this.cmd.l, DT);
+    const vr = this.model.ramp(this.vr, this.cmd.r, DT);
+    const next = integrate(this.pose, vl, vr, robot.wheelbase, DT);
     const body = footprint(robot, next);
-    const hit = mission.obstacles.find((o) => polysOverlap(body, o.poly));
+    const hit = mission.obstacles.find(
+      (o) =>
+        dist(next, o.center) <= boundingRadius(o.poly, o.center) + this.reach &&
+        polysOverlap(body, o.poly),
+    );
+    this.energy += PLATFORM.electronicsPower * DT;
     if (hit) {
-      this.onBlocked(hit);
+      this.onBlocked(hit, vl, vr);
       return;
     }
-    this.freeFor += DT;
+    this.energy +=
+      (this.model.power(vl, (vl - this.vl) / DT) + this.model.power(vr, (vr - this.vr) / DT)) * DT;
+    this.vl = vl;
+    this.vr = vr;
+    this.encL += vl * DT;
+    this.encR += vr * DT;
+    // Resting against an obstacle is not a release.
+    if (vl !== 0 || vr !== 0) this.freeFor += DT;
     if (this.freeFor > CONTACT_RELEASE) {
       this.contactId = null;
       this.blockedFor = 0;
@@ -187,10 +224,22 @@ export class Simulation {
   }
 
   /** The body is held at its last clear pose while an obstacle blocks it. */
-  private onBlocked(o: Obstacle): void {
+  private onBlocked(o: Obstacle, vl: number, vr: number): void {
     this.blockedFor += DT;
     this.freeFor = 0;
-    if (this.contactId === o.id) return;
+    if (this.model.slips) {
+      // Weak grip: the wheels keep turning on the spot and the encoders count.
+      this.vl = vl;
+      this.vr = vr;
+      this.encL += vl * DT;
+      this.encR += vr * DT;
+    }
+    this.energy += this.model.stallPower * DT * (Number(vl !== 0) + Number(vr !== 0));
+    if (this.contactId === o.id) {
+      if (!this.model.slips) this.vl = this.vr = 0;
+      return;
+    }
+    // The contact sample keeps the wheel speeds at the moment of impact.
     this.contactId = o.id;
     this.collisions++;
     const { point } = polyGap(footprint(this.recording.robot, this.pose), o.poly);
@@ -199,6 +248,8 @@ export class Simulation {
       type: 'collision',
       obstacleId: o.id,
       speed: Math.abs(this.vl + this.vr) / 2,
+      vl: this.vl,
+      vr: this.vr,
       point,
       bearingDeg: deg(Math.atan2(local.y, local.x)),
     });
@@ -227,7 +278,7 @@ export class Simulation {
     if (dist(this.pose, target) <= target.radius) this.end('target-reached');
     else if (this.collisions >= contactLimit) this.end('contact-limit');
     else if (this.blockedFor >= IMMOBILISED_AFTER) this.end('immobilised');
-    else if (this.interpreter.finished && atRest) this.end('program-ended');
+    else if (this.controller.finished && atRest) this.end('program-ended');
     else if (this.time >= timeLimit) this.end('time-limit');
   }
 
@@ -266,9 +317,10 @@ export class Simulation {
       cmdR: this.cmd.r,
       rays: this.rays,
       nearest: nearestReading(this.rays),
-      blockId: this.interpreter.activeBlockId,
+      blockId: this.controller.activeBlockId,
       contactId: this.contactId,
       travelled: this.travelled,
+      energy: this.energy,
     };
     frames.push(frame);
     for (const e of this.pending) {

@@ -17,6 +17,11 @@ export interface Pose extends Vec2 {
 export type PayloadMount = 'deck' | 'front';
 
 export interface RobotConfig {
+  /** Component ids from the registry. */
+  chassis: string;
+  motor: string;
+  sensor: string;
+  battery: string;
   wheelDiameter: number;
   /** Lateral distance between wheel contact points. */
   wheelbase: number;
@@ -34,10 +39,13 @@ export interface RobotConfig {
   /** Which components are bolted on. The chassis is always present. */
   leftDriveFitted: boolean;
   rightDriveFitted: boolean;
+  batteryFitted: boolean;
   sensorFitted: boolean;
   payloadFitted: boolean;
   payloadMount: PayloadMount;
 }
+
+export type Sector = 'any' | 'left' | 'ahead' | 'right';
 
 export type Block =
   | { id: string; kind: 'forward'; distance: number }
@@ -45,8 +53,17 @@ export type Block =
   | { id: string; kind: 'turn'; angleDeg: number }
   | { id: string; kind: 'stop' }
   | { id: string; kind: 'wait'; seconds: number }
-  | { id: string; kind: 'ifObstacle'; then: Block[]; else: Block[] }
-  | { id: string; kind: 'repeat'; count: number; body: Block[] };
+  | {
+      id: string;
+      kind: 'ifObstacle';
+      sector: Sector;
+      /** Only returns closer than this count; null uses the full sensor range. */
+      within: number | null;
+      then: Block[];
+      else: Block[];
+    }
+  /** `count: null` repeats until the mission ends. */
+  | { id: string; kind: 'repeat'; count: number | null; body: Block[] };
 
 export type BlockKind = Block['kind'];
 export type Program = Block[];
@@ -114,6 +131,8 @@ export interface Frame extends Pose {
   contactId: string | null;
   /** True path length travelled so far. */
   travelled: number;
+  /** Electrical energy drawn from the battery so far, J. */
+  energy: number;
 }
 
 export type EndReason =
@@ -137,6 +156,9 @@ export type SimEvent = EventBase &
         obstacleId: string;
         /** Body speed at contact. */
         speed: number;
+        /** Wheel surface speeds just before contact. */
+        vl: number;
+        vr: number;
         point: Vec2;
         /** Contact direction from the robot centre, robot frame, degrees. */
         bearingDeg: number;

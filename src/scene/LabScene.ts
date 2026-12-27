@@ -1,9 +1,9 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { BEAM_ANGLES_DEG, bodyExtents, derive } from '../sim/kinematics';
+import { bodyExtents, derive, effectiveRange } from '../sim/kinematics';
+import { sensorSpec } from '../sim/registry';
 import { rad } from '../sim/geometry';
-import { getMission } from '../sim/missions';
 import { sense } from '../sim/simulation';
 import type { Frame, Mission, Recording, RobotConfig, Vec2 } from '../sim/types';
 import { frameAt } from '../state/frames';
@@ -18,8 +18,11 @@ import {
   placeModule,
   type Module,
 } from './assembly';
+import { buildDimensions, disposeDimensions, sizeLabels } from './dimensions';
 import { Environment } from './environment';
 import { RobotModel, disposeChildren } from './robotModel';
+
+const FLOOR = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
 type LabState = ReturnType<typeof useLab.getState>;
 
@@ -32,12 +35,19 @@ export class LabScene {
   private readonly camera = new THREE.PerspectiveCamera(38, 1, 0.05, 60);
   private readonly controls: OrbitControls;
   private readonly robot = new RobotModel();
-  private readonly key = new THREE.DirectionalLight(0xe8f1ff, 2.6);
+  private readonly key = new THREE.DirectionalLight(0xfff3e2, 2.3);
   private environment: Environment | null = null;
   private mission: Mission | null = null;
   private readonly overlays = new THREE.Group();
   private readonly preview = new THREE.Group();
   private previewFor: RobotConfig | null = null;
+  private previewMission: Mission | null = null;
+  private readonly dimensions = new THREE.Group();
+  private dimensionsFor: RobotConfig | null = null;
+  private lastState: LabState | null = null;
+  private stale = true;
+  /** Arena item being dragged. */
+  private carried: string | null = null;
   private trail: Trail;
   private ghost: Trail;
   private readonly impacts = new THREE.Group();
@@ -66,14 +76,14 @@ export class LabScene {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
+    this.renderer.toneMappingExposure = 1.12;
     host.append(this.renderer.domElement);
 
-    this.scene.background = new THREE.Color(0x0a0f16);
-    this.scene.fog = new THREE.Fog(0x0a0f16, 13, 30);
+    this.scene.background = new THREE.Color(0x12171f);
+    this.scene.fog = new THREE.Fog(0x12171f, 14, 32);
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.38;
+    this.scene.environmentIntensity = 0.5;
     pmrem.dispose();
 
     this.key.castShadow = true;
@@ -81,24 +91,26 @@ export class LabScene {
     this.key.shadow.bias = -0.0004;
     this.key.shadow.normalBias = 0.01;
     this.key.shadow.radius = 4;
-    const rim = new THREE.DirectionalLight(0x3d8bff, 0.9);
+    const rim = new THREE.DirectionalLight(0x86b4ff, 1.1);
     rim.position.set(-4, 3, -8);
-    const grid = new THREE.GridHelper(60, 60, 0x182230, 0x111923);
+    const grid = new THREE.GridHelper(60, 60, 0x222b37, 0x1a212b);
     grid.position.y = -0.17;
     this.scene.add(this.key, this.key.target, rim, grid);
-    this.scene.add(new THREE.HemisphereLight(0x8fb4e0, 0x0c1118, 0.5));
+    this.scene.add(new THREE.HemisphereLight(0xbcd3f0, 0x1a1f27, 0.35));
     this.scene.add(this.robot.group, this.overlays, this.preview, this.impacts);
+    this.scene.add(this.dimensions);
 
-    this.trail = new Trail(0x35d0e6, 0.013, 0.95);
-    this.ghost = new Trail(0x8b9bb0, 0.009, 0.6);
+    this.trail = new Trail(0x35d0e6, 0.02, 0.95);
+    this.ghost = new Trail(0x9fb0c6, 0.014, 0.6);
     this.scene.add(this.trail.mesh, this.ghost.mesh);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.maxPolarAngle = Math.PI / 2 - 0.04;
-    this.controls.minDistance = 0.5;
+    this.controls.minDistance = 0.35;
     this.controls.maxDistance = 16;
     this.controls.addEventListener('start', () => (this.flight = null));
+    this.controls.addEventListener('change', () => (this.stale = true));
 
     this.observer = new ResizeObserver(() => this.resize());
     this.observer.observe(host);
@@ -125,48 +137,75 @@ export class LabScene {
   }
 
   update(s: LabState, now: number, dt: number): void {
-    const mission = getMission(s.missionId);
-    if (mission !== this.mission) this.loadMission(mission);
-
     const rec = isReviewStage(s.stage) ? s.recording : null;
+    const live = rec !== null && (s.status === 'running' || s.replaying);
+    if (s !== this.lastState || this.held || this.carried || live) this.stale = true;
+    this.lastState = s;
+
+    // Recordings keep their own copy of the arena they were made in.
+    const mission = rec?.mission ?? s.mission;
+    if (mission !== this.mission) this.loadMission(mission);
     const config = rec?.robot ?? s.robot;
     this.robot.build(config);
     const frame = rec ? frameAt(rec.frames, s.cursor) : null;
     const pose = frame ?? mission.start;
+    const building = s.stage === 'construct';
+    if (this.robot.animateExplode(building && s.exploded ? 1 : 0, dt)) this.stale = true;
+    if (this.robot.placeModules(building, this.held, dt)) this.stale = true;
+    this.updateCamera(s, pose, dt);
+    this.controls.update(dt);
+    // Nothing on screen changes while the user is only reading or typing.
+    if (!this.stale) return;
+    this.stale = false;
+
     this.robot.group.position.set(pose.x, 0, -pose.y);
     this.robot.group.rotation.y = pose.th;
-    this.robot.animateExplode(s.stage === 'construct' && s.exploded ? 1 : 0, dt);
-    const building = s.stage === 'construct';
-    this.robot.placeModules(building, this.held, dt);
     this.updateMounts(config, building);
-    this.robot.highlight(s.stage === 'construct' || s.stage === 'design' ? s.part : null);
+    const closeUp = building || (s.stage === 'design' && !s.arenaEditing);
+    this.robot.highlight(closeUp ? s.part : null);
     const rays = frame?.rays ?? sense(config, mission.start, mission.obstacles);
     this.robot.setBeams(
       rays.map((r) => r.d),
-      config.sensorRange,
+      effectiveRange(config),
     );
     this.robot.showBeams(config.sensorFitted && !(building && s.exploded));
     const radius = config.wheelDiameter / 2;
     this.robot.spinWheels((frame?.encL ?? 0) / radius, (frame?.encR ?? 0) / radius);
-
-    this.updatePreview(mission, config, rec === null && s.stage !== 'construct');
+    this.updateDimensions(config, s.stage === 'design' && s.camera === 'rover');
+    this.updatePreview(mission, config, rec === null && s.camera !== 'rover');
+    this.overlays.visible = !closeUp || s.camera !== 'rover';
     this.updateTrails(s, rec, frame);
-    this.environment?.update(now, frame?.contactId ?? null);
-    this.updateCamera(s, pose, dt);
-    this.controls.update(dt);
+    this.environment?.update(live ? now : 0, frame?.contactId ?? null, s.selected);
     this.renderer.render(this.scene, this.camera);
   }
 
+  private updateDimensions(c: RobotConfig, visible: boolean): void {
+    this.dimensions.visible = visible;
+    if (!visible) return;
+    if (c !== this.dimensionsFor) {
+      this.dimensionsFor = c;
+      disposeDimensions(this.dimensions);
+      this.dimensions.add(...buildDimensions(c).children);
+    }
+    this.dimensions.position.copy(this.robot.group.position);
+    this.dimensions.rotation.copy(this.robot.group.rotation);
+    sizeLabels(this.dimensions, this.host.clientHeight, this.camera.fov);
+  }
+
   private loadMission(mission: Mission): void {
-    if (this.environment) {
-      this.scene.remove(this.environment.group);
-      this.environment.dispose();
+    const { width, depth } = mission.bounds;
+    const old = this.mission?.bounds;
+    if (!this.environment || !old || old.width !== width || old.depth !== depth) {
+      if (this.environment) {
+        this.scene.remove(this.environment.group);
+        this.environment.dispose();
+      }
+      this.environment = new Environment(mission.bounds);
+      this.scene.add(this.environment.group);
+      this.viewKey = '';
     }
     this.mission = mission;
-    this.previewFor = null;
-    this.viewKey = '';
-    this.environment = new Environment(mission);
-    this.scene.add(this.environment.group);
+    this.environment.setMission(mission);
     disposeChildren(this.overlays);
     const route = new THREE.Line(
       new THREE.BufferGeometry().setFromPoints(mission.referenceRoute.map((p) => v3(p, 0.008))),
@@ -181,7 +220,6 @@ export class LabScene {
     route.computeLineDistances();
     this.overlays.add(route);
 
-    const { width, depth } = mission.bounds;
     const cx = width / 2;
     const cz = -depth / 2;
     this.key.position.set(cx - 2.5, 7, cz + 4.5);
@@ -197,14 +235,16 @@ export class LabScene {
   /** Floor projection of sensor coverage and stopping distance from the start pose. */
   private updatePreview(mission: Mission, c: RobotConfig, visible: boolean): void {
     this.preview.visible = visible;
-    if (!visible || this.previewFor === c) return;
+    if (!visible || (this.previewFor === c && this.previewMission === mission)) return;
     this.previewFor = c;
+    this.previewMission = mission;
     disposeChildren(this.preview);
     const d = derive(c);
     const { front, halfWidth } = bodyExtents(c);
-    const spread = rad(BEAM_ANGLES_DEG.at(-1)! - BEAM_ANGLES_DEG[0]);
+    // A single beam still gets a visible sliver.
+    const spread = Math.max(0.012, rad(sensorSpec(c.sensor).beams.at(-1)! * 2));
     const fan = new THREE.Mesh(
-      new THREE.CircleGeometry(c.sensorRange, 40, rad(c.sensorYawDeg) - spread / 2, spread),
+      new THREE.CircleGeometry(effectiveRange(c), 40, rad(c.sensorYawDeg) - spread / 2, spread),
       overlay(0x35d0e6, 0.13),
     );
     fan.position.set(c.sensorX, 0.005, -c.sensorY);
@@ -234,52 +274,98 @@ export class LabScene {
     disposeChildren(this.impacts);
     for (const e of rec?.events ?? []) {
       if (e.type !== 'collision') continue;
-      const ring = new THREE.Mesh(new THREE.RingGeometry(0.1, 0.125, 40), overlay(0xf0524f, 0.95));
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.12, 0.16, 40), overlay(0xf0524f, 0.95));
       ring.rotation.x = -Math.PI / 2;
       ring.position.copy(v3(e.point, 0.012));
       const pin = new THREE.Mesh(
-        new THREE.ConeGeometry(0.04, 0.11, 4),
+        new THREE.ConeGeometry(0.075, 0.2, 4),
         new THREE.MeshBasicMaterial({ color: 0xf0524f }),
       );
       pin.rotation.x = Math.PI;
-      pin.position.copy(v3(e.point, 0.72));
+      pin.position.copy(v3(e.point, 0.8));
       this.impacts.add(ring, pin);
     }
   }
 
   private updateCamera(s: LabState, pose: Vec2 & { th: number }, dt: number): void {
-    const { width, depth } = this.mission!.bounds;
-    const bench = s.stage === 'construct';
-    const mode = bench ? 'bench' : s.camera;
-    const key = `${mode}:${s.missionId}`;
-    const at = v3(pose, 0.1);
+    const mode = s.stage === 'construct' ? 'bench' : s.camera;
+    const at = v3(pose, 0.09);
+    // A new pose, such as another mission's start, needs a new close-up.
+    const where = mode === 'bench' || mode === 'rover' ? `${pose.x},${pose.y}` : '';
+    const key = `${mode}:${where}:${this.camera.aspect.toFixed(2)}`;
     if (key !== this.viewKey) {
       this.viewKey = key;
-      const aspect = Math.max(0.6, Math.min(1, this.camera.aspect / 1.5));
-      const reach = Math.max(width, depth * 1.5) / aspect;
-      const center = new THREE.Vector3(width / 2, 0, -depth / 2);
+      const { front, rear, halfWidth } = bodyExtents(this.robotConfig(s));
+      const size = Math.max(front + rear, halfWidth * 2) / 0.45;
+      const near = (x: number, y: number, z: number) => ({
+        look: at,
+        eye: at.clone().add(new THREE.Vector3(x, y, z).multiplyScalar(size / this.narrow())),
+      });
       const views = {
-        bench: { look: at, eye: at.clone().add(new THREE.Vector3(0.85, 0.62, 1.05)) },
-        orbit: {
-          look: center.clone().add(new THREE.Vector3(0.2, 0, 0.25)),
-          eye: center.clone().add(new THREE.Vector3(-reach * 0.13, reach * 0.87, reach * 0.95)),
-        },
-        top: { look: center, eye: center.clone().add(new THREE.Vector3(0, reach * 1.12, 0.01)) },
-        chase: { look: at, eye: at.clone().add(new THREE.Vector3(-1.7, 1.1, 0.7)) },
+        bench: () => near(0.8, 0.72, 1.02),
+        rover: () => near(0.68, 0.5, 0.88),
+        orbit: () => this.frameArena(new THREE.Vector3(-0.1, 0.8, 0.85)),
+        top: () => this.frameArena(new THREE.Vector3(0, 1, 0.001)),
+        chase: () => near(-1.7, 1.1, 0.7),
       };
-      this.flight = { ...views[mode], age: 0 };
+      this.flight = { ...views[mode](), age: 0 };
     }
     if (this.flight) {
       this.flight.age += dt;
       const k = 1 - Math.exp(-dt * 6);
       this.camera.position.lerp(this.flight.eye, k);
       this.controls.target.lerp(this.flight.look, k);
-      if (this.flight.age > 1.2) this.flight = null;
+      this.stale = true;
+      if (this.flight.age > 1) {
+        this.camera.position.copy(this.flight.eye);
+        this.controls.target.copy(this.flight.look);
+        this.flight = null;
+      }
     } else if (mode === 'chase') {
       const delta = at.sub(this.controls.target).multiplyScalar(1 - Math.exp(-dt * 8));
       this.controls.target.add(delta);
       this.camera.position.add(delta);
     }
+  }
+
+  private robotConfig(s: LabState): RobotConfig {
+    return (isReviewStage(s.stage) && s.recording?.robot) || s.robot;
+  }
+
+  /** Below 1 on portrait viewports, where the width limits what fits. */
+  private narrow(): number {
+    return Math.min(1, this.camera.aspect / 1.2);
+  }
+
+  /** Camera position along `direction` from which the whole arena just fits. */
+  private frameArena(direction: THREE.Vector3): { look: THREE.Vector3; eye: THREE.Vector3 } {
+    const { width, depth } = this.mission!.bounds;
+    const toEye = direction.clone().normalize();
+    const probe = this.camera.clone();
+    probe.up.set(0, 1, 0);
+    probe.position.copy(toEye);
+    probe.lookAt(0, 0, 0);
+    const inverse = probe.quaternion.clone().invert();
+    const corners = [-0.2, width + 0.2].flatMap((x) =>
+      [0.2, -depth - 0.2].flatMap((z) => [0, 0.42].map((y) => new THREE.Vector3(x, y, z))),
+    );
+    const tanY = Math.tan(rad(this.camera.fov / 2)) * 0.9;
+    const tanX = tanY * this.camera.aspect;
+    // In camera axes each side needs |offset| ≤ tan · depth; solve both axes for
+    // the centre and the distance that make opposite corners touch the frame.
+    const local = corners.map((c) => c.applyQuaternion(inverse));
+    const span = (axis: 'x' | 'y', tan: number) => {
+      const hi = Math.max(...local.map((p) => p[axis] + tan * p.z));
+      const lo = Math.min(...local.map((p) => p[axis] - tan * p.z));
+      return { centre: (hi + lo) / 2, back: (hi - lo) / (2 * tan) };
+    };
+    const [h, v] = [span('x', tanX), span('y', tanY)];
+    const eye = new THREE.Vector3(h.centre, v.centre, Math.max(h.back, v.back)).applyQuaternion(
+      probe.quaternion,
+    );
+    // Look at the floor point on the optical axis so orbiting feels anchored.
+    const look = eye.clone().addScaledVector(toEye, -eye.y / toEye.y);
+    return { look, eye };
   }
 
   /** Rings on the rover mark where removed parts belong. */
@@ -316,6 +402,15 @@ export class LabScene {
   private onPointerDown(e: PointerEvent): void {
     this.down = { x: e.clientX, y: e.clientY };
     const s = useLab.getState();
+    if (e.button === 0 && s.arenaEditing) {
+      const item = this.environment?.itemAt(this.rayFrom(e)) ?? null;
+      s.select(item);
+      if (!item) return;
+      this.carried = item;
+      this.controls.enabled = false;
+      this.renderer.domElement.setPointerCapture(e.pointerId);
+      return;
+    }
     if (e.button !== 0 || !this.canAssemble(s)) return;
     const hit = this.robot.moduleAt(this.rayFrom(e));
     if (!hit) return;
@@ -342,14 +437,22 @@ export class LabScene {
   private onPointerMove(e: PointerEvent): void {
     const el = this.renderer.domElement;
     const s = useLab.getState();
+    if (this.carried) {
+      if (!this.dragged(e)) return;
+      this.down = { x: -1e4, y: -1e4 };
+      const p = this.rayFrom(e).ray.intersectPlane(FLOOR, new THREE.Vector3());
+      if (p) s.moveArenaItem(this.carried, { x: p.x, y: -p.z });
+      return;
+    }
     if (!this.held) {
-      const hovering =
-        this.canAssemble(s) && e.buttons === 0 && this.robot.moduleAt(this.rayFrom(e));
+      if (e.buttons !== 0) return;
+      const hovering = s.arenaEditing
+        ? this.environment?.itemAt(this.rayFrom(e))
+        : this.canAssemble(s) && this.robot.moduleAt(this.rayFrom(e));
       el.style.cursor = hovering ? 'grab' : '';
       return;
     }
-    const moved = this.down && Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) > 4;
-    if (!moved) return;
+    if (!this.dragged(e)) return;
     el.style.cursor = 'grabbing';
     const point = this.rayFrom(e).ray.intersectPlane(this.held.plane, new THREE.Vector3());
     if (!point) return;
@@ -361,20 +464,24 @@ export class LabScene {
   }
 
   private onPointerUp(e: PointerEvent): void {
-    const click = this.down && Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) <= 4;
+    const click = this.down !== null && !this.dragged(e) && this.carried === null;
     this.release();
     this.down = null;
     const s = useLab.getState();
-    if (!click || (s.stage !== 'design' && s.stage !== 'construct')) return;
+    if (!click || s.arenaEditing || (s.stage !== 'design' && s.stage !== 'construct')) return;
     const part = this.robot.partAt(this.rayFrom(e));
-    if (part) {
-      s.setPart(part);
-      s.setStage('construct');
-    }
+    if (part) s.setPart(part);
+  }
+
+  /** Whether the pointer has moved far enough to be a drag, not a click. */
+  private dragged(e: PointerEvent): boolean {
+    return this.down !== null && Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) > 4;
   }
 
   private release(): void {
     this.held = null;
+    this.carried = null;
+    this.stale = true;
     this.controls.enabled = true;
     this.renderer.domElement.style.cursor = '';
   }
@@ -385,6 +492,7 @@ export class LabScene {
     this.renderer.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.stale = true;
   }
 
   dispose(): void {

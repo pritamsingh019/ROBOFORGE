@@ -1,33 +1,26 @@
 import { describe, expect, it } from 'vitest';
+import { CHECKS } from '../src/learning/checks';
+import { CONCEPTS } from '../src/learning/concepts';
+import { EXPERIMENTS } from '../src/learning/experiments';
+import { predictionRecord, reviewPrediction } from '../src/learning/prediction';
 import { promptsFor } from '../src/learning/tutor';
+import { EXAMPLES } from '../src/state/examples';
 import { objectivesFor } from '../src/learning/progress';
 import { mountPoint, placeModule } from '../src/scene/assembly';
 import { diagnose } from '../src/sim/diagnostics';
 import { derive } from '../src/sim/kinematics';
-import { computeMetrics, traceHash } from '../src/sim/metrics';
 import { BASE_ROBOT, MISSIONS, getMission } from '../src/sim/missions';
 import { runMission } from '../src/sim/simulation';
 import type { Program, RobotConfig } from '../src/sim/types';
-import type { Run } from '../src/state/store';
+import { summariseRun, type Run } from '../src/state/project';
 
 const corridor = getMission('corridor');
 
 function experiment(id: string, robot: Partial<RobotConfig> = {}, program?: Program): Run {
   const m = getMission(id);
   const rec = runMission(m, { ...m.defaultRobot, ...robot }, program ?? m.defaultProgram);
-  const d = diagnose(rec)[0]!;
-  return {
-    id: crypto.randomUUID(),
-    n: 1,
-    missionId: id,
-    robot: rec.robot,
-    program: rec.program,
-    prediction: { outcome: 'contact', reason: '', time: null },
-    metrics: computeMetrics(rec),
-    finding: d.title,
-    code: d.code,
-    hash: traceHash(rec),
-  };
+  const prediction = { outcome: 'contact' as const, reason: '', time: null, distance: null };
+  return summariseRun(rec, diagnose(rec), { n: 1, prediction, reflection: '' });
 }
 
 describe('assembly', () => {
@@ -47,7 +40,7 @@ describe('assembly', () => {
   });
 
   it('leaves the design unchanged when a part is dropped on its own mount', () => {
-    for (const module of ['left', 'right', 'sensor', 'payload'] as const) {
+    for (const module of ['left', 'right', 'battery', 'sensor', 'payload'] as const) {
       const patch = placeModule(BASE_ROBOT, module, mountPoint(BASE_ROBOT, module));
       expect({ ...BASE_ROBOT, ...patch }).toEqual(BASE_ROBOT);
     }
@@ -55,7 +48,7 @@ describe('assembly', () => {
 
   it('removed parts have physical consequences', () => {
     expect(() => runMission(corridor, { ...BASE_ROBOT, leftDriveFitted: false }, [])).toThrow(
-      /left drive/,
+      /left drive/i,
     );
     expect(derive({ ...BASE_ROBOT, payloadFitted: false }).braking).toBeLessThan(
       derive(BASE_ROBOT).braking,
@@ -89,6 +82,11 @@ describe('progression', () => {
         { id: 'aim', kind: 'turn', angleDeg: 19.5 },
         { id: 'go', kind: 'forward', distance: 6.2 },
       ]),
+      experiment(
+        'blocked',
+        { sensor: 'scanner', sensorRange: 1.2 },
+        EXAMPLES.find((e) => e.name === 'Choose the free side')!.build(),
+      ),
     ];
     for (const mission of MISSIONS) {
       expect(states(attempts, mission.id).challenge, mission.id).toBe(true);
@@ -113,5 +111,60 @@ describe('tutor', () => {
     const fixed = { ...corridor.defaultRobot, sensorRange: 0.75 };
     expect(ask(corridor, fixed)).not.toContain('stopping');
     expect(ask(corridor, { ...fixed, sensorRange: 1.9 })).toContain('over-range');
+  });
+});
+
+describe('knowledge checks', () => {
+  it.each(CHECKS.map((c) => [c.id, c] as const))('%s: simulator agrees with the answer', (_, c) => {
+    expect(c.verify()).toBe(true);
+    expect(c.options[c.answer]).toBeDefined();
+    expect(CONCEPTS.some((x) => x.id === c.concept)).toBe(true);
+  });
+});
+
+describe('guided experiments', () => {
+  const solutions: Record<string, () => Run[]> = {
+    'speed-stopping': () => [
+      experiment('corridor'),
+      experiment('corridor', { leftRpm: 50, rightRpm: 50 }),
+    ],
+    'mass-stopping': () => [
+      experiment('corridor', { sensorRange: 0.45, payloadMass: 2 }),
+      experiment('corridor', { sensorRange: 0.45, payloadMass: 8 }),
+    ],
+    compensate: () => [
+      experiment('alignment'),
+      experiment('alignment', {}, [
+        { id: 'aim', kind: 'turn', angleDeg: 19 },
+        { id: 'go', kind: 'forward', distance: 6.2 },
+      ]),
+    ],
+    'look-first': () => [
+      experiment('blocked', { sensor: 'scanner', sensorRange: 1.2 }),
+      experiment('blocked', { sensor: 'scanner', sensorRange: 1.2 }, EXAMPLES[1]!.build()),
+    ],
+  };
+  it.each(EXPERIMENTS.map((e) => [e.id, e] as const))('%s can be completed', (id, e) => {
+    const runs = solutions[id]!();
+    expect(e.steps.map((s) => s.done([]))).toEqual(e.steps.map(() => false));
+    expect(e.steps.map((s) => s.done(runs))).toEqual(e.steps.map(() => true));
+  });
+});
+
+describe('prediction review', () => {
+  it('compares estimates with measurements and accounts for all of the time', () => {
+    const run = experiment('corridor', { sensorRange: 0.75 });
+    run.prediction = { outcome: 'reach', reason: '', time: 20, distance: 8 };
+    const review = reviewPrediction(run)!;
+    expect(review.matched).toBe(true);
+    expect(review.estimates.map((e) => e.measured)).toEqual([
+      run.metrics.time,
+      run.metrics.distance,
+    ]);
+    const { timeDriving, timeTurning, timeStopped, time } = run.metrics;
+    expect(timeDriving + timeTurning + timeStopped).toBeCloseTo(time, 6);
+    const record = predictionRecord([run, experiment('corridor', { sensorRange: 0.75 })]);
+    expect(record).toMatchObject({ made: 2, correct: 1, timed: 1 });
+    expect(record.meanTimeError).toBeCloseTo(Math.abs(20 - time), 6);
   });
 });

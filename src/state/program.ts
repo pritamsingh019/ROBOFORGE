@@ -22,9 +22,9 @@ export function createBlock(kind: BlockKind): Block {
     case 'wait':
       return { id, kind, seconds: 1 };
     case 'ifObstacle':
-      return { id, kind, then: [], else: [] };
+      return { id, kind, sector: 'any', within: null, then: [], else: [] };
     case 'repeat':
-      return { id, kind, count: 5, body: [] };
+      return { id, kind, count: null, body: [] };
   }
 }
 

@@ -116,6 +116,36 @@ export function distToPolyline(p: Vec2, line: Vec2[]): number {
   return best;
 }
 
+/** Andrew's monotone chain; counter-clockwise, without collinear points. */
+export function convexHull(points: Vec2[]): Vec2[] {
+  const sorted = points.toSorted((a, b) => a.x - b.x || a.y - b.y);
+  const half = (list: Vec2[]) => {
+    const out: Vec2[] = [];
+    for (const p of list) {
+      while (out.length >= 2) {
+        const [a, b] = [out.at(-2)!, out.at(-1)!];
+        if ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) > 1e-12) break;
+        out.pop();
+      }
+      out.push(p);
+    }
+    return out.slice(0, -1);
+  };
+  return [...half(sorted), ...half(sorted.toReversed())];
+}
+
+const radii = new WeakMap<Vec2[], number>();
+
+/** Largest distance from `center` to the outline; cached per polygon. */
+export function boundingRadius(poly: Vec2[], center: Vec2): number {
+  let r = radii.get(poly);
+  if (r === undefined) {
+    r = Math.max(...poly.map((p) => dist(p, center)));
+    radii.set(poly, r);
+  }
+  return r;
+}
+
 export function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }
