@@ -43,6 +43,15 @@ export async function openApp({ width = 1366, height = 768 } = {}) {
       return route.abort();
     },
   );
+  // Names the graphics driver and every reset of it in the log, to explain slow or failed runs.
+  const started = Date.now();
+  await page.exposeFunction('graphicsNote', (note) =>
+    console.log(`graphics: ${((Date.now() - started) / 1000).toFixed(1)} s ${note}`),
+  );
+  await page.addInitScript(() => {
+    for (const name of ['webglcontextlost', 'webglcontextrestored'])
+      document.addEventListener(name, () => window.graphicsNote(name), true);
+  });
   await page.goto(origin);
 
   const button = (name) => page.getByRole('button', { name, exact: true });
