@@ -1429,6 +1429,8 @@ details > :is(p, code, button) {
 }
 .plot canvas {
   display: block;
+  /* Its width is measured after the first paint. */
+  max-width: 100%;
 }
 .plot.seekable {
   cursor: ew-resize;

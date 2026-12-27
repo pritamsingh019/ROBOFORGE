@@ -23,8 +23,8 @@
 
 ## Verification
 
-- Browser tests run in Chromium with software rendering on Linux. Firefox, Safari, real graphics hardware and Windows have
-  not been tested. The Windows instructions follow from the tools' own support, not from a test run.
+- Browser tests run in Chromium on Linux and in Edge on a hosted Windows Server machine, both without a graphics card.
+  Firefox, Safari and real graphics hardware have not been tested. See [WINDOWS.md](WINDOWS.md).
 - Controls have accessible names, visible focus and keyboard operation, but no screen reader was used to test them. The
   3D view itself needs a pointer; each action in it has an equivalent in the panels.
 - No learners have used the product yet, so no claim is made about how well it teaches.

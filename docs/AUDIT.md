@@ -28,6 +28,8 @@ What the previous version lacked, and the defects found while building and testi
 - A failed sidestep into a second obstacle was explained as if the first had been hit.
 - The 3D view stayed blank after a graphics reset, for example after sleep. It now redraws.
 - At 1280 px the mission's subtitle ran into the camera buttons.
+- The timeline was drawn 900 px wide for a moment when it first appeared, which widened narrow pages.
+- Edge could request the tab icon after the network was switched off. The icon is now part of the page.
 - A quiz answer was checked against a constant, which proved nothing. It now uses the simulator's integrator.
 
 ## Changes to earlier tests

@@ -1,7 +1,7 @@
 # Acceptance report
 
 Version 1.0.0. Results come from the automated tests and from operating the production build in Chromium with software
-rendering on Linux.
+rendering on Linux. Windows results are in [WINDOWS.md](WINDOWS.md).
 
 ## Checks
 
@@ -60,7 +60,7 @@ Weights reflect effort and importance and are a judgement. Scores count what was
 | Learning system          | 10      | 9      | Written reasoning is not assessed                              |
 | Registry and workspace   | 10      | 9      | Parts are added in code, not in the interface                  |
 | Local-first and security | 8       | 8      |                                                                |
-| Engineering quality      | 10      | 9      | No Windows or screen reader run                                |
+| Engineering quality      | 10      | 9      | No run on a real laptop or with a screen reader                |
 | Qualification            | 7       | 6      | One browser engine                                             |
 | Documentation            | 5       | 5      |                                                                |
 | **Total**                | **100** | **93** |                                                                |

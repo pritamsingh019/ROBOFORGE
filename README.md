@@ -57,6 +57,7 @@ The simulation is a simplified model and is not calibrated against real hardware
 | -------------------------------------------- | ----------------------------------------------------- |
 | [User guide](docs/USER_GUIDE.md)             | Every environment, step by step                       |
 | [Demonstration](docs/DEMO.md)                | A three-minute script                                 |
+| [Windows](docs/WINDOWS.md)                   | What has and has not been verified on Windows         |
 | [Installation](docs/INSTALLATION.md)         | Windows, macOS and Linux; hosting the build           |
 | [Architecture](docs/ARCHITECTURE.md)         | Modules, data flow and extension points               |
 | [Simulation model](docs/SIMULATION_MODEL.md) | Equations, assumptions and forensic rules             |
