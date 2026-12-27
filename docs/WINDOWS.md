@@ -23,7 +23,7 @@ Windows 10.0.26100 x64 (Windows Server), Microsoft Edge 159, Node.js 22.24, 4 pr
 | 0.60 m                | Mission complete | Beacon reached with no contact                   | 23.40 s | 0          |
 | 1.40 m                | Mission aborted  | Detoured around Slab A, which was not in the way | 35.80 s | 1          |
 
-These equal the results on Linux. With software rendering the 3D view ran at 7 to 13 frames per second. Edge often reset
+These equal the results on Linux. With software rendering the 3D view ran at 6 to 13 frames per second. Edge often reset
 its graphics driver 2 to 4 seconds after starting on this machine; the application recovered every time.
 
 ## To do on the laptop
